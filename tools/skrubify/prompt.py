@@ -118,11 +118,10 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
   neural net's own validation) is legitimate and must be KEPT -- it is per-fit,
   not the outer CV. What must go is the *outer* fold loop over the whole table.
   Anything the original did per fold and cannot be expressed as recorded ops
-  (dummy-class augmentation, a hand-rolled soft-vote ensemble, a torch training
-  loop) belongs in a small `ClassifierMixin, BaseEstimator` / `RegressorMixin,
-  BaseEstimator` wrapper applied with `.skb.apply(wrapper, y=y)`, so it is
-  re-run per fold on that fold's training rows only. Mixins come FIRST in the
-  bases, before BaseEstimator.
+  (dummy-class augmentation, a torch training loop) belongs in a small
+  `ClassifierMixin, BaseEstimator` / `RegressorMixin, BaseEstimator` wrapper
+  applied with `.skb.apply(wrapper, y=y)`, so it is re-run per fold on that
+  fold's training rows only. Mixins come FIRST in the bases, before BaseEstimator.
 * **EARLY STOPPING NEEDS NO WRAPPER -- it has one correct form.** An
   `early_stopping_rounds` / `eval_set` handed to an estimator applied directly
   in the plan has no eval set and cannot stay as written, but the fix is the
@@ -149,8 +148,9 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
     `model.fit(..., eval_set=...)` -- a DEFECT. It buries the split in one
     opaque node, and the plan then cannot show the very thing it exists to
     show. A wrapper is correct ONLY when its `fit` does something no recorded
-    op can express -- a torch loop, an internal ensemble, per-fold class
-    weights -- never merely to split rows before `model.fit`. Needing to build
+    op can express -- a torch loop, dummy-class augmentation, per-fold class
+    weights -- never merely to split rows before `model.fit` or to hide an
+    ensemble of standard boosters. Needing to build
     the estimator inside `fit` to dodge CatBoost's cloning bug is not a reason
     either: use plain `CatBoostClassifier` / `CatBoostRegressor` /
     `CatBoostRanker` with `tuple` instead of `list` for `cat_features` /
@@ -177,6 +177,59 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
   Never disguise a keyword argument to slip past a rule -- no `"eval" + "_set"`,
   no `**{"early_stopping_rounds": 50}` spelling. If a kwarg feels like it needs
   hiding, you are reaching for the wrong pattern; reach for `GetXY` instead.
+* **MULTI-MODEL ENSEMBLES AND LEARNED OOF BLENDS KEEP BARE MODELS IN THE PLAN.**
+  Never hide multiple standard models (`LGBM*`, `CatBoost*`, `XGB*`, sklearn
+  estimators) inside an opaque ensemble wrapper (`OOFBlend`,
+  `EarlyStoppedWeightedEnsemble`, `OOFProbabilities`) and NEVER build
+  disconnected nested DataOps sub-plans (`skrub.var(...)` +
+  `plan.skb.make_learner().fit(...)`) inside an estimator's `fit()`. Keep every
+  base model (and any per-branch preprocessor) as a bare `.skb.apply(...)` node
+  in `pred` (guide section 7):
+  - **Fixed-weight / equal-average regression blend:** apply each bare
+    regressor directly with `.skb.apply(...)` (sharing one `GetXY` split if
+    early-stopped) and combine their predictions in one `skrub.eval_mode()`-gated
+    `.skb.apply_func`.
+  - **Fixed-weight / equal-average classification blend (soft-voting):** NEVER
+    combine bare classifier `.skb.apply(...)` nodes in an `eval_mode()`-gated
+    `.skb.apply_func` (`roc_auc` mixes `decision_function` log-odds with hard
+    labels across LGBM/XGB/CatBoost, and `accuracy`/`f1` pass hard labels and
+    fail with `nan`). Instead, pull probabilities via
+    `node.skb.applied_estimator.predict_proba(X_eval)`, assemble
+    `probs = X_eval[[]].assign(...)`, and apply a small fixed-weight
+    `ClassifierMixin, BaseEstimator` meta-estimator defining `predict_proba`
+    and `predict` (no `decision_function`). Without early stopping, use `X`
+    directly instead of `GetXY` (a fixed-weight combiner learns no weights in
+    `fit`); with early stopping, share one `GetXY` returning `"X_eval"`.
+  - **Learned blend / stacker / calibrator** (`SLSQP` / `Nelder-Mead` weights,
+    `LogisticRegression` / `Ridge` stacking, `IsotonicRegression` calibration,
+    threshold tuning on OOF predictions): extend `GetXY` (`no_wrap=True`) with
+    `"X_eval"` (`X_val` in `fit_transform`, `X` in `transform`), apply every
+    base model bare on `(X_fit, y_fit)`, pull predictions via
+    `node.skb.applied_estimator.predict_proba(X_eval)[:, 1]` (or
+    `.predict(X_eval)` for regression, or each class column for multiclass),
+    assemble the meta-features with pure recorded ops
+    `probs = X_eval[[]].assign(...)` (no local UDF), and apply the
+    meta-estimator `pred = probs.skb.apply(meta_model, y=y_val)`. Only the small
+    meta-estimator itself (e.g. `SimplexBlend`, joint weight+clipping or
+    threshold tuner) is custom when no sklearn estimator fits the original's
+    optimizer. This preserves the original's 1x fit budget and removes the leaky
+    OOF-weight fit without nested 5x5 CV.
+  - **Per-branch preprocessing, calibration, and target transforms:** keep
+    shared preprocessing before `GetXY`; when a specific branch needs its own
+    stateful preprocessor (`SimpleImputer`, `StandardScaler`, `OneHotEncoder`),
+    fit it bare on `X_fit` and transform `X_eval` through
+    `prep_node.skb.applied_estimator.transform(X_eval)` before calling the
+    branch model's `.skb.applied_estimator` (never pass untransformed `X_eval`
+    to a model fitted on transformed `X_fit`). Per-model calibrators apply
+    directly before `assign` (`p_cal = p.skb.apply(IsotonicRegression(...), y=y_val)`).
+    For target-transformed regression ensembles (raw `y` in `mark_as_y()`),
+    either invert each base model's prediction with `.skb.apply_func(np.expm1)`
+    before a raw-space blend on `y_val`, or fit the meta-estimator on
+    `y_val.skb.apply_func(np.log1p)` and invert `pred_log` afterwards with a
+    `skrub.eval_mode()` gate.
+  - When scoring a positive error metric (`log_loss`, `rmse`, `mae`) through
+    sklearn's negated `neg_*` scorer, negate `mean_test_score` when printing
+    `Final Validation Performance:` so it matches the original's sign.
 * DO drop everything that is not part of producing a cross-validated score:
   test-set prediction, submission files, intermediate parquet/csv dumps,
   progress printing per fold, directory creation, chunked reads.

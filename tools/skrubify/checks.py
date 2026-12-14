@@ -341,6 +341,30 @@ def _target_transform_check(source: str) -> list[tuple[str, str]]:
             return bool(names_in(node.func.value) & over)
         return False
 
+    def is_y_key(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and (node.value == "y" or node.value.startswith("y_")))
+
+    def has_y_split_lookup(node: ast.AST, over: set[str]) -> bool:
+        """Expression transforming a target slice pulled straight out of `X_y`."""
+        for sub in ast.walk(node):
+            if (isinstance(sub, ast.Subscript)
+                    and (names_in(sub.value) & over)
+                    and is_y_key(sub.slice)):
+                return True
+            if (isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "get"
+                    and (names_in(sub.func.value) & over)
+                    and sub.args and is_y_key(sub.args[0])):
+                return True
+        return False
+
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+
     marked: set[str] = set()       # names holding the marked (raw) target
     derived: set[str] = set()      # names holding a TRANSFORM of the marked target
     # Names holding a section 7 GetXY node: a dict of train/eval PIECES of X and
@@ -350,44 +374,149 @@ def _target_transform_check(source: str) -> list[tuple[str, str]]:
     # stopping conversion and the repair round "fixes" it by bolting an
     # identity function onto the predictions (observed).
     splits: set[str] = set()
+    apply_targets: dict[int, set[str]] = {}
+    assigns: list[tuple[set[str], ast.AST]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Assign) or node.value is None:
             continue
         targets = {t.id for t in node.targets if isinstance(t, ast.Name)}
-        if marks_y(node.value):
+        if not targets:
+            continue
+        val = node.value
+        assigns.append((targets, val))
+        if marks_y(val):
             marked |= targets
-        elif is_apply(node.value):
+        elif is_apply(val):
             # A plan node, not target arithmetic. `no_wrap=True` marks the
             # dict-returning splitter whose pieces stay in the raw domain.
-            if _apply_skips_wrap(node.value):
+            apply_targets[id(val)] = targets
+            if _apply_skips_wrap(val):
                 splits |= targets
-        elif is_lookup(node.value, splits):
+        elif is_lookup(val, splits):
             marked |= targets
-        elif names_in(node.value) & (marked | derived) and not isinstance(
-                node.value, (ast.Name, ast.Attribute)):
+        elif ((names_in(val) & (marked | derived))
+              or has_y_split_lookup(val, splits)) and not isinstance(
+                val, (ast.Name, ast.Attribute)):
             derived |= targets
+
+    def y_is_transformed(val: ast.AST) -> bool:
+        return (isinstance(val, ast.Name) and val.id in derived) or (
+            not isinstance(val, ast.Name)
+            and (bool(names_in(val) & (marked | derived))
+                 or has_y_split_lookup(val, splits)))
+
+    def has_inverse_op(expr: ast.AST) -> bool:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Call):
+                cname = _callee_name(sub)
+                if cname in ("apply_func", "expm1", "exp", "inverse_transform", "power"):
+                    return True
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Pow):
+                return True
+        return False
+
+    top_funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    raw_meta_helpers = {
+        name for name, fn in top_funcs.items()
+        if any(
+            is_apply(sub) and not _apply_skips_wrap(sub)
+            and any(kw.arg == "y" and not y_is_transformed(kw.value)
+                    for kw in sub.keywords)
+            for sub in ast.walk(fn)
+        )
+    }
+
+    apply_y_calls = [
+        (node, kw.value)
+        for node in ast.walk(tree)
+        if is_apply(node)
+        for kw in node.keywords
+        if kw.arg == "y"
+    ]
+    raw_meta_calls = [
+        call for call, y_val in apply_y_calls
+        if not _apply_skips_wrap(call) and not y_is_transformed(y_val)
+    ]
+
+    # Map named `.skb.apply` variables to `.skb.applied_estimator` attribute nodes.
+    named_applied_nodes: dict[str, list[ast.Attribute]] = {}
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Attribute) and node.attr == "applied_estimator"
+                and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "skb"
+                and isinstance(node.value.value, ast.Name)):
+            named_applied_nodes.setdefault(node.value.value.id, []).append(node)
+
+    def applied_nodes_for(call: ast.Call) -> list[ast.Attribute]:
+        nodes: list[ast.Attribute] = []
+        p1 = parents.get(id(call))
+        p2 = parents.get(id(p1)) if p1 is not None else None
+        if (isinstance(p1, ast.Attribute) and p1.attr == "skb"
+                and isinstance(p2, ast.Attribute) and p2.attr == "applied_estimator"):
+            nodes.append(p2)
+        for name in apply_targets.get(id(call), set()):
+            nodes.extend(named_applied_nodes.get(name, ()))
+        return nodes
+
+    def returns_to_raw_domain(call: ast.Call) -> bool:
+        ae_nodes = applied_nodes_for(call)
+        if not ae_nodes:
+            return False
+        flow_vars: set[str] = set()
+        for ae in ae_nodes:
+            cur: ast.AST | None = ae
+            while cur is not None and not isinstance(cur, (ast.Assign, ast.Return)):
+                cur = parents.get(id(cur))
+            if isinstance(cur, ast.Assign) and cur.value is not None:
+                if has_inverse_op(cur.value):
+                    return True
+                flow_vars |= {t.id for t in cur.targets if isinstance(t, ast.Name)}
+            elif isinstance(cur, ast.Return) and cur.value is not None:
+                if has_inverse_op(cur.value):
+                    return True
+        if not flow_vars:
+            return False
+        changed = True
+        while changed:
+            changed = False
+            for targets, rhs in assigns:
+                if names_in(rhs) & flow_vars:
+                    if has_inverse_op(rhs):
+                        return True
+                    new_names = targets - flow_vars
+                    if new_names:
+                        flow_vars |= new_names
+                        changed = True
+        for m_call in raw_meta_calls:
+            if m_call is call:
+                continue
+            inputs = (m_call.func.value, *m_call.args)
+            if any(names_in(inp) & flow_vars for inp in inputs):
+                return True
+        for sub in ast.walk(tree):
+            if (isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id in raw_meta_helpers):
+                call_args = (*sub.args, *(kw.value for kw in sub.keywords))
+                if any(names_in(arg) & flow_vars for arg in call_args):
+                    if not any(y_is_transformed(arg) for arg in call_args):
+                        return True
+        return False
 
     gated = ("eval_mode" in source) or (".skb.match(" in source)
     out: list[tuple[str, str]] = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "apply"):
-            continue
-        for kw in node.keywords:
-            if kw.arg != "y":
+    for call, y_val in apply_y_calls:
+        if y_is_transformed(y_val) and not gated:
+            if returns_to_raw_domain(call):
                 continue
-            transformed = (isinstance(kw.value, ast.Name) and kw.value.id in derived) or (
-                not isinstance(kw.value, ast.Name)
-                and names_in(kw.value) & (marked | derived))
-            if transformed and not gated:
-                out.append((ERROR, f"line {node.lineno}: the model is fitted on a "
-                            "TRANSFORMED target while the score is computed against "
-                            "the mark_as_y node, so the predictions end up in the "
-                            "wrong domain. Either mark the transformed target "
-                            "directly, or map the predictions back with "
-                            "`pred.skb.apply_func(inverse, skrub.eval_mode())` "
-                            "returning the input unchanged in \"fit\" mode "
-                            "(guide section 8)."))
+            out.append((ERROR, f"line {call.lineno}: the model is fitted on a "
+                        "TRANSFORMED target while the score is computed against "
+                        "the mark_as_y node, so the predictions end up in the "
+                        "wrong domain. Either mark the transformed target "
+                        "directly, or map the predictions back with "
+                        "`pred.skb.apply_func(inverse, skrub.eval_mode())` "
+                        "returning the input unchanged in \"fit\" mode "
+                        "(guide section 8)."))
     return out
 
 
@@ -696,7 +825,363 @@ def _gratuitous_wrapper_check(source: str) -> list[tuple[str, str]]:
                     '`fit_kwargs={"eval_set": (X_val, y_val), ...}`, keeping the '
                     "original's patience and split fraction. A wrapper is "
                     "correct only when `fit` does something no recorded op can "
-                    "express (a torch loop, an internal ensemble)."))
+                    "express (a torch loop, dummy-class augmentation, per-fold "
+                    "class weights)."))
+    return out
+
+
+_LINEAR_META_CLASSES = frozenset({
+    "LogisticRegression", "LinearRegression", "Ridge", "RidgeClassifier",
+    "Lasso", "ElasticNet",
+})
+
+_STANDARD_PREDICTOR_CLASSES = frozenset({
+    "LGBMClassifier", "LGBMRegressor", "LGBMRanker",
+    "XGBClassifier", "XGBRegressor", "XGBRanker",
+    "CatBoostClassifier", "CatBoostRegressor", "CatBoostRanker",
+    "RandomForestClassifier", "RandomForestRegressor",
+    "ExtraTreesClassifier", "ExtraTreesRegressor",
+    "HistGradientBoostingClassifier", "HistGradientBoostingRegressor",
+    "GradientBoostingClassifier", "GradientBoostingRegressor",
+    "MLPClassifier", "MLPRegressor", "SVC", "SVR",
+    "KNeighborsClassifier", "KNeighborsRegressor",
+}) | _LINEAR_META_CLASSES
+
+_NONLINEAR_BASE_CLASSES = _STANDARD_PREDICTOR_CLASSES - _LINEAR_META_CLASSES
+
+_CV_SPLITTER_CLASSES = frozenset({
+    "KFold", "StratifiedKFold", "GroupKFold", "StratifiedGroupKFold",
+    "TimeSeriesSplit", "RepeatedKFold", "RepeatedStratifiedKFold",
+    "ShuffleSplit", "StratifiedShuffleSplit", "GroupShuffleSplit",
+})
+
+
+def _callee_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return ""
+
+
+def _nested_learner_check(source: str) -> list[tuple[str, str]]:
+    """`.skb.make_learner()` / `.skb.make_estimator()` inside a `def`/`class`.
+
+    Fitting secondary DataOps plans inside a custom estimator's `fit()` hides
+    every base model from `pred`'s DAG and defeats both structural diffing and
+    stratum lowering (guide section 7).
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    inner: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for row in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                inner.add(row)
+    out: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("make_learner", "make_estimator")
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "skb"
+                and node.lineno in inner):
+            out.append((ERROR, f"line {node.lineno}: `.skb.{node.func.attr}()` inside a "
+                        "function/class runs a disconnected nested DataOps plan and "
+                        "hides the base models from `pred`. Expose each bare model "
+                        "directly in `pred` with `.skb.apply(...)`, share one "
+                        "`no_wrap=True` GetXY split returning `X_eval`, and pull "
+                        "held-out/test predictions via "
+                        "`node.skb.applied_estimator.predict_proba(X_eval)` "
+                        "(guide section 7)."))
+    return out
+
+
+def _opaque_ensemble_wrapper_check(source: str) -> list[tuple[str, str]]:
+    """A custom estimator hiding multiple standard models or an inner OOF CV loop.
+
+    Hiding LGBM + CatBoost + XGB (or an inner k-fold OOF cross-fitting loop
+    over base models) inside one wrapper class collapses the ensemble into a
+    single opaque node that stratum cannot lower and pipeline diffs cannot
+    inspect. Expose the bare models directly in `pred` with `GetXY` (`X_eval`)
+    + `.skb.applied_estimator` + `X_eval[[]].assign(...)` + a small
+    meta-estimator (guide section 7).
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    top_funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    splitter_funcs = {
+        name for name, fn in top_funcs.items()
+        if any(isinstance(c, ast.Call) and _callee_name(c) in _CV_SPLITTER_CLASSES
+               for c in ast.walk(fn))
+    }
+
+    def expand_nodes(root: ast.AST, methods: dict[str, ast.FunctionDef]) -> list[ast.AST]:
+        """Collect `root` plus external same-class methods and module helpers it calls."""
+        seen: set[int] = {id(n) for n in ast.walk(root)}
+        queue: list[ast.AST] = [root]
+        nodes: list[ast.AST] = []
+        while queue:
+            cur = queue.pop()
+            nodes.append(cur)
+            for sub in ast.walk(cur):
+                if not isinstance(sub, ast.Call):
+                    continue
+                target = None
+                if isinstance(sub.func, ast.Name) and sub.func.id in top_funcs:
+                    target = top_funcs[sub.func.id]
+                elif (isinstance(sub.func, ast.Attribute)
+                      and isinstance(sub.func.value, ast.Name)
+                      and sub.func.value.id == "self"
+                      and sub.func.attr in methods):
+                    target = methods[sub.func.attr]
+                if target is not None and id(target) not in seen:
+                    seen.add(id(target))
+                    queue.append(target)
+        return nodes
+
+    def max_predictor_calls(
+        node: ast.AST,
+        methods: dict[str, ast.FunctionDef],
+        visiting: frozenset[int] = frozenset(),
+    ) -> tuple[int, set[str]]:
+        """Max standard-predictor instantiations on any single path through `node`."""
+        if isinstance(node, ast.If):
+            tc, tn = max_predictor_calls(node.test, methods, visiting)
+            bc, bn = 0, set()
+            for stmt in node.body:
+                c, n = max_predictor_calls(stmt, methods, visiting)
+                bc += c
+                bn |= n
+            ec, en = 0, set()
+            for stmt in node.orelse:
+                c, n = max_predictor_calls(stmt, methods, visiting)
+                ec += c
+                en |= n
+            if bc >= ec:
+                return tc + bc, tn | bn
+            return tc + ec, tn | en
+        if isinstance(node, ast.IfExp):
+            tc, tn = max_predictor_calls(node.test, methods, visiting)
+            bc, bn = max_predictor_calls(node.body, methods, visiting)
+            ec, en = max_predictor_calls(node.orelse, methods, visiting)
+            return (tc + bc, tn | bn) if bc >= ec else (tc + ec, tn | en)
+        if isinstance(node, ast.Call):
+            total, names = 0, set()
+            cname = _callee_name(node)
+            if cname in _STANDARD_PREDICTOR_CLASSES:
+                total += 1
+                names.add(cname)
+            else:
+                target = None
+                if isinstance(node.func, ast.Name) and node.func.id in top_funcs:
+                    target = top_funcs[node.func.id]
+                elif (isinstance(node.func, ast.Attribute)
+                      and isinstance(node.func.value, ast.Name)
+                      and node.func.value.id == "self"
+                      and node.func.attr in methods):
+                    target = methods[node.func.attr]
+                if target is not None and id(target) not in visiting:
+                    next_vis = visiting | {id(target)}
+                    for stmt in target.body:
+                        c, n = max_predictor_calls(stmt, methods, next_vis)
+                        total += c
+                        names |= n
+            for child in (*node.args, *(kw.value for kw in node.keywords)):
+                c, n = max_predictor_calls(child, methods, visiting)
+                total += c
+                names |= n
+            if isinstance(node.func, ast.Attribute):
+                c, n = max_predictor_calls(node.func.value, methods, visiting)
+                total += c
+                names |= n
+            return total, names
+        total, names = 0, set()
+        for child in ast.iter_child_nodes(node):
+            c, n = max_predictor_calls(child, methods, visiting)
+            total += c
+            names |= n
+        return total, names
+
+    out: list[tuple[str, str]] = []
+    for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+        bases = _bases(cls)
+        if not (bases & {"BaseEstimator", "ClassifierMixin", "RegressorMixin", "TransformerMixin"}):
+            continue
+        methods = {m.name: m for m in cls.body if isinstance(m, ast.FunctionDef)}
+        if not ({"fit", "fit_transform"} & set(methods)):
+            continue
+        if not ({"predict", "predict_proba", "transform"} & set(methods)):
+            continue
+
+        # 1. Multiple standard predictors along one execution path (including helpers
+        #    and estimators injected into the class constructor at call sites).
+        cls_nodes = expand_nodes(cls, methods)
+        init_count, init_names = (
+            max_predictor_calls(methods["__init__"], methods, frozenset({id(methods["__init__"])}))
+            if "__init__" in methods else (0, set())
+        )
+        best_count, best_names = 0, set()
+        for entry_name in ("fit", "fit_transform"):
+            if entry_name in methods:
+                fn = methods[entry_name]
+                c, n = max_predictor_calls(fn, methods, frozenset({id(fn)}))
+                if c > best_count:
+                    best_count, best_names = c, n
+        inst_calls = [
+            sub for sub in ast.walk(tree)
+            if isinstance(sub, ast.Call) and _callee_name(sub) == cls.name
+        ]
+        injected_count, injected_names = 0, set()
+        for inst in inst_calls:
+            c, n = 0, set()
+            for arg in (*inst.args, *(kw.value for kw in inst.keywords)):
+                ac, an = max_predictor_calls(arg, methods)
+                c += ac
+                n |= an
+            if c > injected_count:
+                injected_count, injected_names = c, n
+        total_models = init_count + best_count + injected_count
+        found_names = init_names | best_names | injected_names
+        if total_models >= 2:
+            listed = ", ".join(sorted(found_names))
+            out.append((ERROR, f"line {cls.lineno}: {cls.name} hides multiple standard "
+                        f"models ({listed}) inside one opaque wrapper class. Expose "
+                        "each model directly in `pred` as a bare `.skb.apply(...)` "
+                        "node: for fixed-weight regression blends, combine bare "
+                        "regressors with an `eval_mode()`-gated `.skb.apply_func`; "
+                        "for classification blends or learned weights/stacking, pull "
+                        "predictions via `node.skb.applied_estimator.predict_proba"
+                        "(X_eval)` (or `.predict(X_eval)`) + `X_eval[[]].assign(...)` "
+                        "+ a small meta-estimator, using `GetXY` returning `X_eval` "
+                        "when early-stopping or learning meta-weights (guide section 7)."))
+            continue
+
+        # 2. Inner CV splitter loop or cross_val_predict fitting base predictors.
+        #    A terminal ClassifierMixin/RegressorMixin meta-calibrator (e.g. Platt
+        #    scaling or IsotonicRegression) fitting only linear/calibrator models
+        #    without `clone(...)` is allowed; TransformerMixin OOF loops and any
+        #    inner CV over non-linear base predictors or `clone(...)` are rejected.
+        cv_vars: set[str] = set()
+        init_fn = methods.get("__init__")
+        if init_fn is not None:
+            init_params = [a.arg for a in init_fn.args.args[1:]]
+            defaults = init_fn.args.defaults
+            splitter_params: set[str] = set()
+            for pname, dval in zip(init_params[len(init_params) - len(defaults):], defaults):
+                if isinstance(dval, ast.Call) and _callee_name(dval) in _CV_SPLITTER_CLASSES:
+                    splitter_params.add(pname)
+            for inst in inst_calls:
+                for idx, arg in enumerate(inst.args):
+                    if (idx < len(init_params) and isinstance(arg, ast.Call)
+                            and (_callee_name(arg) in _CV_SPLITTER_CLASSES
+                                 or _callee_name(arg) in splitter_funcs)):
+                        splitter_params.add(init_params[idx])
+                for kw in inst.keywords:
+                    if (kw.arg in init_params and isinstance(kw.value, ast.Call)
+                            and (_callee_name(kw.value) in _CV_SPLITTER_CLASSES
+                                 or _callee_name(kw.value) in splitter_funcs)):
+                        splitter_params.add(kw.arg)
+            for node in ast.walk(init_fn):
+                if (isinstance(node, ast.Assign)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id in splitter_params):
+                    for t in node.targets:
+                        if (isinstance(t, ast.Attribute)
+                                and isinstance(t.value, ast.Name)
+                                and t.value.id == "self"):
+                            cv_vars.add(f"self.{t.attr}")
+
+        for subroot in cls_nodes:
+            for node in ast.walk(subroot):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                    cname = _callee_name(node.value)
+                    if cname in _CV_SPLITTER_CLASSES or cname in splitter_funcs:
+                        for t in node.targets:
+                            if isinstance(t, ast.Name):
+                                cv_vars.add(t.id)
+                            elif (isinstance(t, ast.Attribute)
+                                  and isinstance(t.value, ast.Name)
+                                  and t.value.id == "self"):
+                                cv_vars.add(f"self.{t.attr}")
+
+        def is_cv_split_call(call: ast.Call) -> bool:
+            if not (isinstance(call.func, ast.Attribute) and call.func.attr == "split"):
+                return False
+            recv = call.func.value
+            if isinstance(recv, ast.Call):
+                cname = _callee_name(recv)
+                if cname in _CV_SPLITTER_CLASSES or cname in splitter_funcs:
+                    return True
+            if isinstance(recv, ast.Name) and recv.id in cv_vars:
+                return True
+            if (isinstance(recv, ast.Attribute)
+                    and isinstance(recv.value, ast.Name)
+                    and recv.value.id == "self"
+                    and f"self.{recv.attr}" in cv_vars):
+                return True
+            return False
+
+        is_transformer = "TransformerMixin" in bases
+        disallowed_in_cv = (
+            _STANDARD_PREDICTOR_CLASSES if is_transformer else _NONLINEAR_BASE_CLASSES
+        )
+
+        has_inner_cv_fit = False
+        for subroot in cls_nodes:
+            for node in ast.walk(subroot):
+                if (isinstance(node, ast.Call)
+                        and _callee_name(node) == "cross_val_predict"):
+                    cls_calls = [
+                        c for r in cls_nodes
+                        for c in ast.walk(r) if isinstance(c, ast.Call)
+                    ]
+                    if is_transformer or any(
+                        _callee_name(c) == "clone"
+                        or _callee_name(c) in disallowed_in_cv
+                        for c in cls_calls
+                    ):
+                        has_inner_cv_fit = True
+                        break
+                if isinstance(node, ast.For):
+                    iter_nodes = [node.iter]
+                elif isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)):
+                    iter_nodes = [g.iter for g in node.generators]
+                else:
+                    continue
+                if not any(isinstance(c, ast.Call) and is_cv_split_call(c)
+                           for it in iter_nodes for c in ast.walk(it)):
+                    continue
+                loop_calls = [
+                    c for r in expand_nodes(node, methods)
+                    for c in ast.walk(r) if isinstance(c, ast.Call)
+                ]
+                fits_in_loop = any(
+                    _callee_name(c) in ("fit", "fit_transform") for c in loop_calls
+                )
+                if fits_in_loop and any(
+                    _callee_name(c) == "clone"
+                    or _callee_name(c) in disallowed_in_cv
+                    for c in loop_calls
+                ):
+                    has_inner_cv_fit = True
+                    break
+            if has_inner_cv_fit:
+                break
+        if has_inner_cv_fit:
+            out.append((ERROR, f"line {cls.lineno}: {cls.name} runs an inner CV "
+                        "`.split(...)` loop fitting models inside a custom estimator "
+                        "(multiplying fits by k and hiding the base models). Expose "
+                        "the bare models directly in `pred` with one `no_wrap=True` "
+                        "GetXY split returning `X_eval`, pull predictions via "
+                        "`node.skb.applied_estimator.predict_proba(X_eval)` "
+                        "(or `.predict(X_eval)`), assemble with `X_eval[[]].assign(...)`, "
+                        "and fit only the meta-estimator on `y_val` (guide section 7)."))
     return out
 
 
@@ -1439,6 +1924,8 @@ def _arg_checks(source: str) -> list[tuple[str, str]]:
     out += _early_stopping_check(source)
     out += _pandas_transformer_check(source)
     out += _gratuitous_wrapper_check(source)
+    out += _nested_learner_check(source)
+    out += _opaque_ensemble_wrapper_check(source)
     out += _kwarg_obfuscation_check(source)
     out += _dead_identity_check(source)
     out += _transformer_fit_kwargs_check(source)

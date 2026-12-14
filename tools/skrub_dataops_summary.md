@@ -624,6 +624,153 @@ optimistic. It does keep the regularisation the original intended, which deletin
 Note LightGBM >= 4.6 deprecates `eval_set` in favour of `eval_X`/`eval_y`; keep
 whichever spelling the original used and expect a `LGBMDeprecationWarning`.
 
+### Ensembles and learned OOF blends — keep bare models in the plan
+
+Do **not** hide multiple base models (`LGBMClassifier`, `CatBoostClassifier`,
+`XGBClassifier`, sklearn estimators, ...) inside one opaque wrapper estimator or
+build disconnected nested DataOps sub-plans (`skrub.var(...)` +
+`.skb.make_learner().fit(...)` inside `fit()`). Keep every base model (and any
+per-branch preprocessor) as a bare `.skb.apply(...)` node in `pred`.
+
+1. **Fixed-weight / equal-average regression blends:** apply each bare
+   regressor directly with `.skb.apply(...)` (sharing one `GetXY` split when
+   early-stopped) and combine their outputs in one `skrub.eval_mode()`-gated
+   `.skb.apply_func` returning `None` in `"fit"` mode (section 8). Regressors
+   only expose `.predict()`, so `eval_mode()` gating works for every regression
+   metric.
+
+2. **Fixed-weight / equal-average classification blends (soft-voting):** do
+   **not** combine bare classifier nodes in an `eval_mode()`-gated
+   `.skb.apply_func`. Under `scoring="roc_auc"` / `"average_precision"`, skrub
+   runs `decision_function` mode whenever the first upstream classifier defines
+   it (`LGBMClassifier`, `LogisticRegression`), mixing unbounded log-odds with
+   hard `{0, 1}` labels from classifiers without `decision_function`
+   (`XGBClassifier`, `CatBoostClassifier`, `RandomForestClassifier`). Under
+   `scoring="accuracy"` / `"f1"`, skrub runs `predict` mode, handing every
+   branch hard `{0, 1}` labels so probability averaging fails with
+   `ValueError` (`nan`). Instead, pull each classifier's probabilities via
+   `.skb.applied_estimator.predict_proba(X_eval)`, assemble
+   `probs = X_eval[[]].assign(...)`, and apply a small fixed-weight
+   `ClassifierMixin, BaseEstimator` meta-estimator implementing `predict_proba`
+   and `predict` (no `decision_function`). When no base classifier early-stops,
+   use `X` directly in place of `X_eval` and `y` in place of `y_val` — no
+   `GetXY` split is needed because the fixed-weight combiner learns no weights
+   in `fit` (only `self.classes_ = np.unique(y)`), keeping 100% of each outer
+   training fold. When early-stopping, share one `GetXY` split returning
+   `"X_eval"` just as in (3) below.
+
+3. **Learned blends, stackers, and calibrators** (`SLSQP` / `Nelder-Mead`
+   simplex weights, `LogisticRegression` / `Ridge` stacking, per-model
+   `IsotonicRegression` calibration, threshold tuning on OOF predictions):
+   feeding a bare classifier node directly into a downstream
+   `.skb.apply(meta, ...)` does **not** pass probabilities — skrub sees the
+   downstream `Apply` and replaces `.transform()` with `.predict()` (hard labels
+   on in-sample `X_fit`). Instead, add an `"X_eval"` key to `GetXY` (`X_val` in
+   `fit_transform`, `X` in `transform`) and pull each bare model's predictions
+   through `.skb.applied_estimator`:
+
+   ```python
+   class GetXY(TransformerMixin, BaseEstimator):
+       """Split each outer training fold into fitting and validation rows."""
+
+       def __init__(self, test_size=0.2, random_state=42):
+           self.test_size = test_size
+           self.random_state = random_state
+
+       def fit(self, X, y):
+           return self
+
+       def fit_transform(self, X, y):
+           X_fit, X_val, y_fit, y_val = train_test_split(
+               X, y, test_size=self.test_size, random_state=self.random_state,
+               stratify=y,
+           )
+           return {"X": X_fit, "X_val": X_val, "y": y_fit, "y_val": y_val,
+                   "X_eval": X_val}
+
+       def transform(self, X):
+           return {"X": X, "X_val": None, "y": None, "y_val": None, "X_eval": X}
+
+
+   X_y = X.skb.apply(GetXY(test_size=0.2, random_state=42), y=y, no_wrap=True)
+   X_fit = X_y["X"]
+   y_fit = X_y.get("y", y)
+   X_val = X_y["X_val"]
+   y_val = X_y["y_val"]
+   X_eval = X_y["X_eval"]
+
+   lgb_node = X_fit.skb.apply(lgb.LGBMClassifier(...), y=y_fit, fit_kwargs=...)
+   cb_node  = X_fit.skb.apply(CatBoostClassifier(...), y=y_fit, fit_kwargs=...)
+   xgb_node = X_fit.skb.apply(xgb.XGBClassifier(...),  y=y_fit, fit_kwargs=...)
+
+   p_lgb = lgb_node.skb.applied_estimator.predict_proba(X_eval)[:, 1]
+   p_cb  = cb_node.skb.applied_estimator.predict_proba(X_eval)[:, 1]
+   p_xgb = xgb_node.skb.applied_estimator.predict_proba(X_eval)[:, 1]
+
+   probs = X_eval[[]].assign(lgb=p_lgb, cb=p_cb, xgb=p_xgb)
+   pred  = probs.skb.apply(SimplexBlend(), y=y_val)
+   ```
+
+   How the common ensemble variants fit into this pattern:
+
+   - **Task outputs:** call `.predict_proba(X_eval)[:, 1]` for binary
+     classification, `.predict(X_eval)` for regression, or assign each class
+     column `[:, k]` for multiclass. `X_eval[[]].assign(...)` builds the
+     meta-feature DataFrame as pure recorded ops (no local UDF) and preserves
+     `X_eval`'s index so `probs.skb.apply(meta, y=y_val)` needs no
+     `no_wrap=True`.
+   - **Shared vs. per-branch preprocessing:** stateful preprocessing shared by
+     all base models (e.g. a shared `TruncatedSVD` or feature encoder) can live
+     before `GetXY`. When individual branches need their own preprocessing
+     (e.g. boosters take raw `X_fit`, while an `MLP` / `ExtraTrees` / linear
+     branch needs `SimpleImputer` + `StandardScaler`), fit each preprocessor
+     bare on `X_fit` and transform `X_eval` through its
+     `.skb.applied_estimator.transform(...)` before scoring the branch:
+
+     ```python
+     imp_node = X_fit.skb.apply(SimpleImputer(strategy="median"))
+     scl_node = imp_node.skb.apply(StandardScaler())
+     mlp_node = scl_node.skb.apply(MLPClassifier(...), y=y_fit)
+
+     X_eval_imp = imp_node.skb.applied_estimator.transform(X_eval)
+     X_eval_scl = scl_node.skb.applied_estimator.transform(X_eval_imp)
+     p_mlp = mlp_node.skb.applied_estimator.predict_proba(X_eval_scl)[:, 1]
+     ```
+
+     Never feed untransformed `X_eval` into a model fitted on transformed
+     `X_fit`. This works with `cols=` column subsets too (skrub exposes its
+     column-routing wrapper on `.skb.applied_estimator`), and `X_eval_imp` can
+     also be passed directly in `fit_kwargs={"eval_set": [(X_eval_imp, y_val)]}`
+     for an early-stopped branch (during `fit`, `X_eval` is `X_val`).
+   - **Per-model calibration and learned post-processing:** a per-model
+     calibrator applies directly to that model's `X_eval` predictions before
+     `assign` — e.g.
+     `p_lgb_cal = p_lgb.skb.apply(IsotonicRegression(out_of_bounds="clip"), y=y_val)`
+     (skrub runs `fit_transform` during fit and `transform` during predict).
+     Joint post-processing learned on validation predictions (e.g. optimizing
+     blend weights together with probability clipping `eps`, or tuning a
+     classification threshold for F1/accuracy) belongs in the small
+     meta-estimator applied to `(probs, y_val)`.
+   - **Target-transformed regression ensembles:** mark raw `y` with
+     `mark_as_y()` (section 8) and transform `y_fit_log = y_fit.skb.apply_func(np.log1p)`
+     inside the plan. If the blend runs in **raw space**, invert each base
+     prediction before `assign`
+     (`p_lgb = lgb_node.skb.applied_estimator.predict(X_eval).skb.apply_func(np.expm1)`)
+     and fit the meta-estimator on raw `y_val`. If the blend runs in
+     **transformed space**, pass `y_val_log = y_val.skb.apply_func(np.log1p)` to
+     the meta-estimator (skrub only evaluates `y=` during fit, so `y_val=None`
+     at predict time is safe) and invert `pred_log` afterwards with the
+     section 8 `skrub.eval_mode()` gate.
+   - **Faithfulness and leakage:** this preserves the original's **1× fit
+     budget** and single-model-per-family predictions (no nested 5×5 CV blowup
+     or accidental bagging), avoids `freeze_after_fit()` and `eval_mode()` on
+     learned blends, and keeps every base model exposed as a bare `.skb.apply`
+     node. When the original ran a k-fold loop and fit blend weights on the same
+     OOF rows it scored, that fit was leaky; fitting the meta-estimator on
+     `X_val` carved from each outer fold's training rows removes the outer
+     train/test leak while keeping the early-stopping / blending coupling
+     intact.
+
 ---
 
 ## 8. Target transforms — mark raw y, invert at predict time
@@ -1000,18 +1147,20 @@ pipeline plan (i.e. the file defines `pred`, `DESCRIPTION`, `PARENT`).
     plan before believing it.
 19. **Per-fold logic that cannot be recorded belongs in a wrapper estimator, not
     in the plan.** Recorded ops cover dataframe transformations; anything the
-    eager script did *inside its fold loop* that is not a dataframe
-    transformation — augmenting the training rows, fitting several models and
-    averaging their `predict_proba`, a torch training loop, computing
-    `class_weight` from that fold's `y` — goes into a small
-    `ClassifierMixin, BaseEstimator` / `RegressorMixin, BaseEstimator` wrapper
-    applied with `.skb.apply(wrapper, y=y)`. Inside its `fit` you are in ordinary
-    Python: loops, `.copy()`, an **inner** `train_test_split` for early stopping
-    (legitimate — it is per-fit, not the outer CV). skrub re-fits the wrapper per
-    fold, so the logic stays leakage-free. Mixin first in the bases (pitfall 16).
-    For early stopping specifically, prefer the `GetXY` + `fit_kwargs` pattern in
-    section 7 -- it needs no wrapper at all -- and never just delete
-    `early_stopping_rounds`, which silently trains the full `n_estimators`.
+    eager script did *inside its fold loop* that cannot be expressed in the plan
+    — augmenting the training rows, a torch training loop, computing
+    `class_weight` from that fold's `y`, or positional argmax decoding on
+    mismatched `classes_` — goes into a small `ClassifierMixin, BaseEstimator` /
+    `RegressorMixin, BaseEstimator` wrapper applied with `.skb.apply(wrapper,
+    y=y)`. Inside its `fit` you are in ordinary Python: loops, `.copy()`, an
+    **inner** `train_test_split` for early stopping (legitimate — it is per-fit,
+    not the outer CV). skrub re-fits the wrapper per fold, so the logic stays
+    leakage-free. Mixin first in the bases (pitfall 16).
+    For early stopping and multi-model ensembles/blends specifically, prefer the
+    bare-model `GetXY` + `fit_kwargs` + `.skb.applied_estimator` patterns in
+    section 7 -- they expose every base model in the DAG without an opaque
+    ensemble wrapper -- and never just delete `early_stopping_rounds`, which
+    silently trains the full `n_estimators`.
 20. **A vectorised substitute for a column loop reproduces values, not column
     names or order — and order changes randomised models.** Replacing
     `for c in soil_cols: X[f"{c}_x_Elevation"] = X[c] * X["Elevation"]` with

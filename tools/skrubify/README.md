@@ -360,6 +360,10 @@ python -m skrubify --check skrubify/examples/*_skrub.py
   mutation, submission writing, prediction clipping) → recorded `.assign` ops, a
   `SimpleImputer` replacing a leaky full-table median, and `skrub.eval_mode()`
   gating on the prediction post-processing.
+- `03_*` — a multi-booster k-fold OOF script with SLSQP ensemble weight
+  optimization → shared `GetXY` (`X_eval`) + bare `.skb.apply` boosters +
+  `.skb.applied_estimator.predict_proba(X_eval)` + recorded `X_eval[[]].assign`
+  + `SimplexBlend` (1× fit budget, zero opaque ensemble wrapper).
 
 ## Notes
 
