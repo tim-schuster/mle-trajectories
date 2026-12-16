@@ -41,8 +41,8 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
 
 * Keep the original's model family and every hyperparameter value.
 * Never silently add, drop, or alter thread parameters (`n_jobs`, `thread_count`,
-  `nthread`, `num_threads`) relative to the original, except the output contract's
-  `make_grid_search(n_jobs=1, ...)`.
+  `nthread`, `num_threads`, `num_thread`) relative to the original, except the
+  output contract's `make_grid_search(n_jobs=1, ...)`.
 * Keep the original's features and preprocessing semantics, and the original's
   metric and number of folds.
 * Express the original's validation scheme as the CV splitter on
@@ -188,8 +188,8 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
   `learning_rate`, `alpha` / `lambda_l1` to `reg_alpha`, `lambda` / `lambda_l2`
   to `reg_lambda`, `num_boost_round` to `n_estimators`, `feature_fraction` to
   `colsample_bytree`, `bagging_fraction` to `subsample`, `bagging_freq` to
-  `subsample_freq`, `seed` to `random_state`, and `nthread` / `num_threads` to
-  `n_jobs` only when present in the original. Reserve a thin wrapper only for
+  `subsample_freq`, `seed` to `random_state`, and `nthread` / `num_threads` /
+  `num_thread` to `n_jobs` only when present in the original. Reserve a thin wrapper only for
   native-only features with no sklearn-API equivalent (custom `obj` / `fobj` or
   custom `feval`).
 * **MULTI-MODEL ENSEMBLES AND LEARNED OOF BLENDS KEEP BARE MODELS IN THE PLAN.**
@@ -358,8 +358,11 @@ Hard requirements:
    When a target transform or prediction clip depends on training `y` statistics
    (`y_train.min()`, `y_train.max()`, target scaling), never read `y` at predict
    time: wrap a single model without `fit_kwargs` in `TransformedTargetRegressor`,
-   or fit a small `TransformerMixin` via `X.skb.apply(TargetTx(), y=y, no_wrap=True)`
-   and pass `.skb.applied_estimator` into the inverse or clip step (guide section 8).
+   or fit a small `TransformerMixin` via `y_state = X.skb.apply(TargetTx(), y=y, no_wrap=True)`
+   returning `{"y_t": ..., "tx": self}` in `fit_transform` and `{"y_t": None, "tx": self}`
+   in `transform`, and pass `y_state["tx"]` into the `eval_mode()`-gated inverse
+   or clip step (avoiding `.skb.applied_estimator` so it runs under both `skrub`
+   and `stratum`; guide section 8).
 6. Write fine-grained recorded operations. No Python loop over columns (use
    `skrub.selectors` + transformer broadcasting), no in-place `df["c"] = ...`
    (use `.assign(...)`), and no multi-step `@skrub.deferred` block.

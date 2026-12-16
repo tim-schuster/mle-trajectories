@@ -663,7 +663,7 @@ Map native parameter names to their sklearn-API equivalents:
 | `bagging_fraction` | `subsample` |
 | `bagging_freq` | `subsample_freq` |
 | `seed` | `random_state` |
-| `nthread` / `num_threads` | `n_jobs` (only when present in the original) |
+| `nthread` / `num_threads` / `num_thread` | `n_jobs` (only when present in the original) |
 
 Reserve a thin wrapper estimator only for native-only features with no sklearn-API
 equivalent, such as a custom `obj` / `fobj` objective or custom `feval` metric.
@@ -886,10 +886,13 @@ Store the fitted target statistics in one of two ways.
 2. **Plans with `GetXY` + `fit_kwargs` early stopping or ensembles.** Fit a small
    `TransformerMixin, BaseEstimator` on `(X, y)` via
    `y_state = X.skb.apply(TargetShiftLog(), y=y, no_wrap=True)` so `fit` records
-   the constants on `self`, `fit_transform` returns the transformed `y`, and
-   `transform` returns `None`. Pass `y_state.skb.applied_estimator` into the
-   `eval_mode()`-gated inverse or clip function (or call `.invert(...)` on each
-   base prediction before a raw-space blend):
+   the constants on `self`, `fit_transform` returns `{"y_t": ..., "tx": self}`,
+   and `transform` returns `{"y_t": None, "tx": self}` (identical keys, matching
+   `GetXY`). Fit the model on `y_t = y_state["y_t"]` and pass `y_state["tx"]`
+   into the `eval_mode()`-gated inverse or clip function (or call `.invert(...)`
+   on each base prediction before a raw-space blend). Returning `"tx": self`
+   avoids `.skb.applied_estimator`, which fails under `stratum` `scheduler=True`
+   (`AttributeError: 'Apply' object has no attribute 'estimator_'`):
    ```python
    class TargetShiftLog(TransformerMixin, BaseEstimator):
        def fit(self, X, y=None):
@@ -898,17 +901,21 @@ Store the fitted target statistics in one of two ways.
 
        def fit_transform(self, X, y=None):
            self.fit(X, y)
-           return np.log1p(np.asarray(y, dtype=float) + self.shift_)
+           return {
+               "y_t": np.log1p(np.asarray(y, dtype=float) + self.shift_),
+               "tx": self,
+           }
 
        def transform(self, X):
-           return None
+           return {"y_t": None, "tx": self}
 
        def invert(self, pred):
            return np.expm1(pred) - self.shift_
 
 
    y_state = X.skb.apply(TargetShiftLog(), y=y, no_wrap=True)
-   pred_log = X.skb.apply(model, y=y_state)
+   y_t = y_state["y_t"]
+   pred_log = X.skb.apply(model, y=y_t)
 
    def invert_predictions(pred, tx, mode):
        if mode == "fit":
@@ -916,13 +923,13 @@ Store the fitted target statistics in one of two ways.
        return tx.invert(pred)
 
    pred = pred_log.skb.apply_func(
-       invert_predictions, y_state.skb.applied_estimator, skrub.eval_mode()
+       invert_predictions, y_state["tx"], skrub.eval_mode()
    )
    ```
-   Do **not** call `y.skb.apply(TargetShiftLog())`. Evaluating
-   `y_tx.skb.applied_estimator` in predict mode tries to evaluate its primary
-   input `y` and fails with `UninitializedVariable`. Anchoring the transformer on
-   `X` with `y=y` ensures predict mode evaluates only `X` and never touches `y`.
+   Do **not** call `y.skb.apply(TargetShiftLog())`. Evaluating `y_state["tx"]`
+   in predict mode tries to evaluate its primary input `y` and fails with
+   `UninitializedVariable`. Anchoring the transformer on `X` with `y=y` ensures
+   predict mode evaluates only `X` and never touches `y`.
 
 `eval_mode()` evaluates to `"preview"`, `"fit"`, `"transform"`, `"predict"`, etc.
 `.skb.match(mapping, default=...)` picks by mode; `cond.skb.if_else(a, b)` branches

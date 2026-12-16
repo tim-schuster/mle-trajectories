@@ -306,6 +306,159 @@ def _apply_skips_wrap(call: ast.Call) -> bool:
     return False
 
 
+def _apply_estimator_arg(call: ast.Call) -> ast.AST | None:
+    if call.args:
+        return call.args[0]
+    for kw in call.keywords:
+        if kw.arg == "estimator":
+            return kw.value
+    return None
+
+
+def _unpack_assign_pairs(target: ast.AST, value: ast.AST) -> list[tuple[set[str], ast.AST]]:
+    if isinstance(target, ast.Name):
+        return [({target.id}, value)]
+    if (isinstance(target, (ast.Tuple, ast.List))
+            and isinstance(value, (ast.Tuple, ast.List))
+            and len(target.elts) == len(value.elts)):
+        out: list[tuple[set[str], ast.AST]] = []
+        for t_elt, v_elt in zip(target.elts, value.elts):
+            out.extend(_unpack_assign_pairs(t_elt, v_elt))
+        return out
+    return []
+
+
+def _name_assign_exprs(tree: ast.AST) -> dict[str, list[ast.AST]]:
+    out: dict[str, list[ast.AST]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and node.value is not None:
+            for t in node.targets:
+                for names, rhs in _unpack_assign_pairs(t, node.value):
+                    for name in names:
+                        out.setdefault(name, []).append(rhs)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.target, ast.Name):
+                out.setdefault(node.target.id, []).append(node.value)
+    return out
+
+
+def _resolve_direct_classes(
+    expr: ast.AST | None,
+    class_names: set[str],
+    name_exprs: dict[str, list[ast.AST]],
+    seen: frozenset[str] = frozenset(),
+) -> set[str]:
+    if expr is None:
+        return set()
+    if isinstance(expr, ast.Call):
+        cname = _callee_name(expr)
+        return {cname} if cname in class_names else set()
+    if isinstance(expr, ast.Name):
+        if expr.id in class_names:
+            return {expr.id}
+        if expr.id in seen:
+            return set()
+        found: set[str] = set()
+        for rhs in name_exprs.get(expr.id, ()):
+            found |= _resolve_direct_classes(rhs, class_names, name_exprs, seen | {expr.id})
+        return found
+    return set()
+
+
+def _resolve_nested_classes(
+    expr: ast.AST,
+    class_names: set[str],
+    name_exprs: dict[str, list[ast.AST]],
+    seen: frozenset[str] = frozenset(),
+) -> set[str]:
+    found: set[str] = set()
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Call):
+            cname = _callee_name(sub)
+            if cname in class_names:
+                found.add(cname)
+        elif isinstance(sub, ast.Name):
+            if sub.id in class_names:
+                found.add(sub.id)
+            elif sub.id not in seen and sub.id in name_exprs:
+                next_seen = seen | {sub.id}
+                for rhs in name_exprs[sub.id]:
+                    found |= _resolve_nested_classes(rhs, class_names, name_exprs, next_seen)
+    return found
+
+
+def _classify_no_wrap_class(cls: ast.ClassDef) -> str:
+    ft = _method(cls, "fit_transform")
+    if ft is None:
+        return "other"
+    pos_args = list(ft.args.posonlyargs) + list(ft.args.args)
+    if len(pos_args) < 3:
+        return "other"
+    y_param = pos_args[2].arg
+
+    raw_y: set[str] = {y_param}
+    transformed_y: set[str] = set()
+
+    def _expr_names(node: ast.AST) -> set[str]:
+        return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+    def _is_raw_y_op(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in raw_y
+        if isinstance(expr, ast.Subscript):
+            return _is_raw_y_op(expr.value)
+        if isinstance(expr, ast.Attribute) and expr.attr in ("iloc", "loc", "values", "to_numpy"):
+            return _is_raw_y_op(expr.value)
+        if isinstance(expr, ast.Call):
+            cname = _callee_name(expr)
+            if cname in ("train_test_split", "asarray", "array", "Series", "reset_index", "copy", "take", "to_numpy"):
+                if isinstance(expr.func, ast.Attribute) and _is_raw_y_op(expr.func.value):
+                    return True
+                return any(_expr_names(a) & raw_y for a in expr.args)
+        return False
+
+    def _expr_transforms_y(expr: ast.AST) -> bool:
+        if _expr_names(expr) & transformed_y:
+            return True
+        if not (_expr_names(expr) & raw_y):
+            return False
+        if isinstance(expr, ast.Dict):
+            return any(_expr_transforms_y(v) for v in expr.values)
+        if isinstance(expr, (ast.Tuple, ast.List)):
+            return any(_expr_transforms_y(e) for e in expr.elts)
+        if isinstance(expr, ast.Call) and _callee_name(expr) in ("dict", "zip"):
+            return any(_expr_transforms_y(a) for a in (*expr.args, *(kw.value for kw in expr.keywords)))
+        return not _is_raw_y_op(expr)
+
+    for stmt in ast.walk(ft):
+        if not isinstance(stmt, ast.Assign) or stmt.value is None:
+            continue
+        rhs = stmt.value
+        if (isinstance(rhs, ast.Call) and _callee_name(rhs) == "train_test_split"
+                and any(_expr_names(a) & raw_y for a in rhs.args)):
+            for t in stmt.targets:
+                if isinstance(t, (ast.Tuple, ast.List)) and len(t.elts) >= 4:
+                    for el in t.elts[2:]:
+                        if isinstance(el, ast.Name):
+                            raw_y.add(el.id)
+                elif isinstance(t, ast.Name):
+                    raw_y.add(t.id)
+            continue
+        for t in stmt.targets:
+            for names, sub_rhs in _unpack_assign_pairs(t, rhs):
+                if _expr_transforms_y(sub_rhs):
+                    transformed_y |= names
+                elif _is_raw_y_op(sub_rhs):
+                    raw_y |= names
+
+    returns = [r.value for r in ast.walk(ft) if isinstance(r, ast.Return) and r.value is not None]
+    if any(_expr_transforms_y(r) for r in returns):
+        return "transform_y"
+    if any(_expr_names(r) & raw_y for r in returns):
+        return "split"
+    return "other"
+
+
 def _target_transform_check(source: str) -> list[tuple[str, str]]:
     """Fit on a transformed target, but never invert it on the predictions?
 
@@ -360,44 +513,102 @@ def _target_transform_check(source: str) -> list[tuple[str, str]]:
                 return True
         return False
 
+    def apply_y_expr(call: ast.Call) -> ast.AST | None:
+        for kw in call.keywords:
+            if kw.arg == "y":
+                return kw.value
+        return None
+
     parents: dict[int, ast.AST] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[id(child)] = parent
 
-    marked: set[str] = set()       # names holding the marked (raw) target
-    derived: set[str] = set()      # names holding a TRANSFORM of the marked target
-    # Names holding a section 7 GetXY node: a dict of train/eval PIECES of X and
-    # y. Everything pulled out of it is a SUBSET of the raw target, never a
-    # transform of it -- `y_fit = X_y.get("y", y)` scores in exactly the domain
-    # `mark_as_y` marked. Without this the check fires on every correct early-
-    # stopping conversion and the repair round "fixes" it by bolting an
-    # identity function onto the predictions (observed).
+    local_classes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+    local_class_names = set(local_classes)
+    no_wrap_kinds = {
+        name: _classify_no_wrap_class(cls) for name, cls in local_classes.items()
+    }
+    name_exprs = _name_assign_exprs(tree)
+
+    def _has_skb_attr(node: ast.AST) -> bool:
+        return any(isinstance(sub, ast.Attribute) and sub.attr == "skb"
+                   for sub in ast.walk(node))
+
+    plan_assign_nodes: list[ast.Assign] = []
+
+    def _collect_plan_assigns(node: ast.AST) -> None:
+        if isinstance(node, ast.ClassDef):
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not _has_skb_attr(node):
+            return
+        if isinstance(node, ast.Assign) and node.value is not None:
+            plan_assign_nodes.append(node)
+        for child in ast.iter_child_nodes(node):
+            _collect_plan_assigns(child)
+
+    _collect_plan_assigns(tree)
+    plan_assign_nodes.sort(key=lambda n: n.lineno)
+
+    assigns: list[tuple[set[str], ast.AST]] = []
+    for node in plan_assign_nodes:
+        for t in node.targets:
+            assigns.extend(_unpack_assign_pairs(t, node.value))
+
+    marked: set[str] = set()
+    derived: set[str] = set()
     splits: set[str] = set()
     apply_targets: dict[int, set[str]] = {}
-    assigns: list[tuple[set[str], ast.AST]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign) or node.value is None:
-            continue
-        targets = {t.id for t in node.targets if isinstance(t, ast.Name)}
-        if not targets:
-            continue
-        val = node.value
-        assigns.append((targets, val))
-        if marks_y(val):
-            marked |= targets
-        elif is_apply(val):
-            # A plan node, not target arithmetic. `no_wrap=True` marks the
-            # dict-returning splitter whose pieces stay in the raw domain.
-            apply_targets[id(val)] = targets
-            if _apply_skips_wrap(val):
-                splits |= targets
-        elif is_lookup(val, splits):
-            marked |= targets
-        elif ((names_in(val) & (marked | derived))
-              or has_y_split_lookup(val, splits)) and not isinstance(
-                val, (ast.Name, ast.Attribute)):
-            derived |= targets
+
+    def refs_target(expr: ast.AST | None) -> bool:
+        if expr is None:
+            return False
+        return bool(names_in(expr) & (marked | derived)) or has_y_split_lookup(expr, splits)
+
+    for _ in range(len(assigns) + 1):
+        before = (len(marked), len(derived), len(splits))
+        for targets, val in assigns:
+            if marks_y(val):
+                marked |= targets
+            elif is_apply(val):
+                apply_targets.setdefault(id(val), set()).update(targets)
+                if _apply_skips_wrap(val):
+                    est_classes = _resolve_direct_classes(
+                        _apply_estimator_arg(val), local_class_names, name_exprs
+                    )
+                    if est_classes:
+                        kinds = {no_wrap_kinds[c] for c in est_classes}
+                        if "transform_y" in kinds:
+                            if refs_target(apply_y_expr(val)) or (
+                                bool(names_in(val.func.value) & marked)
+                                or has_y_split_lookup(val.func.value, splits)
+                            ):
+                                derived |= targets
+                        elif "split" in kinds:
+                            splits |= targets
+                    elif (
+                        bool(names_in(val.func.value) & marked)
+                        or has_y_split_lookup(val.func.value, splits)
+                    ):
+                        derived |= targets
+                    else:
+                        splits |= targets
+            elif is_lookup(val, splits):
+                marked |= targets
+            elif isinstance(val, ast.Name):
+                if val.id in derived:
+                    derived |= targets
+                elif val.id in marked:
+                    marked |= targets
+                elif val.id in splits:
+                    splits |= targets
+            elif (
+                (names_in(val) & (marked | derived))
+                or has_y_split_lookup(val, splits)
+            ) and not isinstance(val, ast.Attribute):
+                derived |= targets
+        if (len(marked), len(derived), len(splits)) == before:
+            break
 
     def y_is_transformed(val: ast.AST) -> bool:
         return (isinstance(val, ast.Name) and val.id in derived) or (
@@ -409,7 +620,7 @@ def _target_transform_check(source: str) -> list[tuple[str, str]]:
         for sub in ast.walk(expr):
             if isinstance(sub, ast.Call):
                 cname = _callee_name(sub)
-                if cname in ("apply_func", "expm1", "exp", "inverse_transform", "power"):
+                if cname in ("apply_func", "expm1", "exp", "inverse_transform", "power", "invert"):
                     return True
             if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Pow):
                 return True
@@ -1264,32 +1475,31 @@ def _transformer_output_check(source: str) -> list[tuple[str, str]]:
         tree = ast.parse(source)
     except SyntaxError:
         return []
-    ttr_transformers: set[str] = set()
-    skb_applied: set[str] = set()
+    local_tx = _local_transformer_names(tree)
+    name_exprs = _name_assign_exprs(tree)
+    ttr_classes: set[str] = set()
+    skb_applied_classes: set[str] = set()
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
             continue
         if _callee_name(call) == "TransformedTargetRegressor":
+            if len(call.args) >= 2:
+                ttr_classes |= _resolve_nested_classes(call.args[1], local_tx, name_exprs)
             for kw in call.keywords:
                 if kw.arg == "transformer":
-                    for sub in ast.walk(kw.value):
-                        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
-                            ttr_transformers.add(sub.func.id)
+                    ttr_classes |= _resolve_nested_classes(kw.value, local_tx, name_exprs)
         elif (isinstance(call.func, ast.Attribute) and call.func.attr == "apply"
-              and call.args):
-            est = call.args[0]
-            if isinstance(est, ast.Call) and isinstance(est.func, ast.Name):
-                skb_applied.add(est.func.id)
-            elif isinstance(est, ast.Name):
-                skb_applied.add(est.id)
+              and isinstance(call.func.value, ast.Attribute)
+              and call.func.value.attr == "skb"
+              and not _apply_skips_wrap(call)):
+            est = _apply_estimator_arg(call)
+            skb_applied_classes |= _resolve_direct_classes(est, local_tx, name_exprs)
 
     out: list[tuple[str, str]] = []
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.ClassDef) and any(
-                isinstance(b, ast.Name) and b.id == "TransformerMixin"
-                for b in node.bases)):
+        if not (isinstance(node, ast.ClassDef) and "TransformerMixin" in _bases(node)):
             continue
-        if node.name in ttr_transformers and node.name not in skb_applied:
+        if node.name in ttr_classes and node.name not in skb_applied_classes:
             continue
         for item in node.body:
             if not (isinstance(item, ast.FunctionDef) and item.name == "transform"):
@@ -1310,8 +1520,7 @@ def _transformer_output_check(source: str) -> list[tuple[str, str]]:
 def _local_transformer_names(tree) -> set[str]:
     """Classes defined in this file that skrub will treat as transformers."""
     return {n.name for n in ast.walk(tree)
-            if isinstance(n, ast.ClassDef) and any(
-                isinstance(b, ast.Name) and b.id == "TransformerMixin" for b in n.bases)}
+            if isinstance(n, ast.ClassDef) and "TransformerMixin" in _bases(n)}
 
 
 def _transformer_fit_kwargs_check(source: str) -> list[tuple[str, str]]:
@@ -1847,10 +2056,73 @@ def _catboost_clone_check(source: str) -> list[tuple[str, str]]:
 # sits under the __main__ guard.
 SCORING_CALLS = ("make_grid_search", "make_randomized_search", "cross_validate")
 
-_THREAD_PARAMS = frozenset({"n_jobs", "thread_count", "nthread", "num_threads"})
-_THREAD_SKIP_CALLEES = frozenset(SCORING_CALLS) | frozenset({
-    "cross_val_score", "cross_val_predict",
+_THREAD_PARAMS = frozenset({
+    "n_jobs", "thread_count", "nthread", "num_threads", "num_thread",
 })
+_OUTER_CV_CALLEES = frozenset({
+    "cross_validate", "cross_val_score", "cross_val_predict",
+    "GridSearchCV", "RandomizedSearchCV",
+    "HalvingGridSearchCV", "HalvingRandomSearchCV",
+})
+_CONTRACT_SEARCH_CALLEES = frozenset({
+    "make_grid_search", "make_randomized_search",
+})
+_XGB_CLASSES = frozenset({
+    "XGBRegressor", "XGBClassifier", "XGBRanker",
+    "XGBRFRegressor", "XGBRFClassifier",
+})
+_LGBM_CLASSES = frozenset({
+    "LGBMRegressor", "LGBMClassifier", "LGBMRanker", "LGBMModel",
+})
+_CATBOOST_THREAD_CLASSES = frozenset({
+    "CatBoostClassifier", "CatBoostRegressor", "CatBoostRanker", "CatBoost",
+})
+_SKLEARN_N_JOBS_CLASSES = frozenset({
+    "BaggingClassifier", "BaggingRegressor",
+    "CalibratedClassifierCV", "ColumnTransformer", "DBSCAN",
+    "DictionaryLearning", "ElasticNetCV",
+    "ExtraTreesClassifier", "ExtraTreesRegressor", "FeatureUnion",
+    "GaussianProcessClassifier", "GraphicalLassoCV", "HDBSCAN",
+    "IsolationForest", "Isomap",
+    "KNeighborsClassifier", "KNeighborsRegressor", "KNeighborsTransformer",
+    "KernelPCA", "LabelPropagation", "LabelSpreading",
+    "LarsCV", "LassoCV", "LassoLarsCV", "LatentDirichletAllocation",
+    "LinearRegression", "LocalOutlierFactor", "LocallyLinearEmbedding",
+    "LogisticRegression", "LogisticRegressionCV", "MDS", "MeanShift",
+    "MiniBatchDictionaryLearning", "MiniBatchSparsePCA",
+    "MultiOutputClassifier", "MultiOutputRegressor",
+    "MultiTaskElasticNetCV", "MultiTaskLassoCV",
+    "NearestNeighbors", "Nystroem", "OPTICS",
+    "OneVsOneClassifier", "OneVsRestClassifier",
+    "OrthogonalMatchingPursuitCV", "OutputCodeClassifier",
+    "PassiveAggressiveClassifier", "Perceptron", "RFECV",
+    "RadiusNeighborsClassifier", "RadiusNeighborsRegressor", "RadiusNeighborsTransformer",
+    "RandomForestClassifier", "RandomForestRegressor", "RandomTreesEmbedding",
+    "SGDClassifier", "SequentialFeatureSelector", "SparseCoder", "SparsePCA",
+    "SpectralClustering", "SpectralEmbedding",
+    "StackingClassifier", "StackingRegressor", "TSNE", "TableVectorizer",
+    "TheilSenRegressor", "TunedThresholdClassifierCV",
+    "VotingClassifier", "VotingRegressor",
+})
+_VALID_FAMILY_THREAD_PARAMS: dict[str, frozenset[str]] = {
+    "catboost": frozenset({"thread_count"}),
+    "xgb": frozenset({"n_jobs", "nthread"}),
+    "lgbm": frozenset({"n_jobs", "nthread", "num_threads", "num_thread"}),
+    **{cls.lower(): frozenset({"n_jobs"}) for cls in _SKLEARN_N_JOBS_CLASSES},
+}
+_NATIVE_TRAIN_MODULES: dict[str, str] = {
+    "xgboost": "xgb",
+    "xgb": "xgb",
+    "lightgbm": "lgbm",
+    "lgb": "lgbm",
+}
+_NATIVE_TRAIN_FUNCS = frozenset({"train", "cv"})
+_BINOP_SYMBOLS = {
+    ast.Add: "+",
+    ast.Sub: "-",
+    ast.Mult: "*",
+    ast.FloorDiv: "//",
+}
 
 
 @dataclass(frozen=True)
@@ -1858,26 +2130,202 @@ class _ThreadSetting:
     lineno: int
     param: str
     value: str
+    family: str | None = None
+    callee: str | None = None
+    validate_param: bool = True
 
 
-def _literal_thread_value(node: ast.AST) -> str | None:
+@dataclass
+class _DictEntry:
+    lineno: int
+    value: str
+    consumed: bool = False
+
+
+@dataclass(frozen=True)
+class _ParamSpec:
+    name: str
+    pos_index: int | None
+    default: ast.AST | None
+    targets: tuple[tuple[str | None, str, bool], ...]
+
+
+@dataclass
+class _CallableSpec:
+    params: tuple[_ParamSpec, ...]
+    body_families: tuple[str, ...]
+    def_env: dict[str, str | None] | None = None
+
+
+def _parse_int(text: str) -> int | None:
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _eval_thread_binop(op: ast.operator, left: str, right: str) -> str | None:
+    sym = _BINOP_SYMBOLS.get(type(op))
+    if sym is None:
+        return None
+    li, ri = _parse_int(left), _parse_int(right)
+    if li is not None and ri is not None:
+        if isinstance(op, ast.Add):
+            return str(li + ri)
+        if isinstance(op, ast.Sub):
+            return str(li - ri)
+        if isinstance(op, ast.Mult):
+            return str(li * ri)
+        if isinstance(op, ast.FloorDiv) and ri != 0:
+            return str(li // ri)
+    return f"{left} {sym} {right}"
+
+
+def _resolve_thread_expr(
+    node: ast.AST | None,
+    env: dict[str, str | None],
+    class_attrs: dict[str, dict[str, str]],
+    var_classes: dict[str, str],
+    argparse_defaults: dict[str, str],
+    argparse_vars: set[str],
+) -> str | None:
+    if node is None:
+        return None
     if isinstance(node, ast.Constant):
-        if node.value is None:
-            return "None"
-        if isinstance(node.value, int) and not isinstance(node.value, bool):
+        if node.value is None or isinstance(node.value, bool):
+            return None
+        if isinstance(node.value, int):
             return str(node.value)
         return None
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        operand = node.operand
-        if (isinstance(operand, ast.Constant)
-                and isinstance(operand.value, int)
-                and not isinstance(operand.value, bool)):
-            val = -operand.value if isinstance(node.op, ast.USub) else operand.value
-            return str(val)
+        inner = _resolve_thread_expr(
+            node.operand, env, class_attrs, var_classes, argparse_defaults, argparse_vars
+        )
+        if inner is None:
+            return None
+        val = _parse_int(inner)
+        if val is not None:
+            return str(-val if isinstance(node.op, ast.USub) else val)
+        return f"-{inner}" if isinstance(node.op, ast.USub) else inner
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        base = node.value.id
+        if base == "self":
+            return None
+        if base in class_attrs:
+            return class_attrs[base].get(node.attr)
+        if base in var_classes and var_classes[base] in class_attrs:
+            return class_attrs[var_classes[base]].get(node.attr)
+        if base in argparse_vars and node.attr in argparse_defaults:
+            return argparse_defaults[node.attr]
         return None
-    if isinstance(node, ast.Call) and _callee_name(node) == "cpu_count":
-        return "cpu_count()"
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.Or, ast.And)):
+        parts: list[str] = []
+        for v in node.values:
+            resolved = _resolve_thread_expr(
+                v, env, class_attrs, var_classes, argparse_defaults, argparse_vars
+            )
+            if resolved is None:
+                return None
+            parts.append(resolved)
+        op = " or " if isinstance(node.op, ast.Or) else " and "
+        return op.join(parts)
+    if isinstance(node, ast.BinOp):
+        left = _resolve_thread_expr(
+            node.left, env, class_attrs, var_classes, argparse_defaults, argparse_vars
+        )
+        right = _resolve_thread_expr(
+            node.right, env, class_attrs, var_classes, argparse_defaults, argparse_vars
+        )
+        if left is None or right is None:
+            return None
+        return _eval_thread_binop(node.op, left, right)
+    if isinstance(node, ast.Call):
+        cname = _callee_name(node)
+        if cname == "cpu_count":
+            return "cpu_count()"
+        if (isinstance(node.func, ast.Name) and node.func.id == "int"
+                and len(node.args) == 1 and not node.keywords):
+            return _resolve_thread_expr(
+                node.args[0], env, class_attrs, var_classes, argparse_defaults, argparse_vars
+            )
+        if (isinstance(node.func, ast.Name) and node.func.id in ("min", "max")
+                and node.args and not node.keywords):
+            parts = []
+            for a in node.args:
+                resolved = _resolve_thread_expr(
+                    a, env, class_attrs, var_classes, argparse_defaults, argparse_vars
+                )
+                if resolved is None:
+                    return None
+                parts.append(resolved)
+            int_vals = [v for p in parts if (v := _parse_int(p)) is not None]
+            if len(int_vals) == len(parts):
+                return str(min(int_vals) if node.func.id == "min" else max(int_vals))
+            return f"{node.func.id}({', '.join(parts)})"
     return None
+
+
+def _known_class_family(name: str) -> str | None:
+    if name in _XGB_CLASSES:
+        return "xgb"
+    if name in _LGBM_CLASSES:
+        return "lgbm"
+    if name in _CATBOOST_THREAD_CLASSES:
+        return "catboost"
+    if name in _SKLEARN_N_JOBS_CLASSES:
+        return name.lower()
+    return None
+
+
+def _argparse_dest(call: ast.Call) -> str | None:
+    for kw in call.keywords:
+        if kw.arg == "dest" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            return kw.value.value
+    opts = [
+        a.value for a in call.args
+        if isinstance(a, ast.Constant) and isinstance(a.value, str)
+    ]
+    for opt in opts:
+        if opt.startswith("--"):
+            return opt.lstrip("-").replace("-", "_")
+    for opt in opts:
+        return opt.lstrip("-").replace("-", "_")
+    return None
+
+
+@dataclass
+class _Scope:
+    env: dict[str, str | None]
+    dict_scopes: list[dict[str, dict[str, list[_DictEntry]]]]
+    var_family: dict[str, str]
+    var_classes: dict[str, str]
+    callables: dict[str, _CallableSpec]
+    argparse_vars: set[str]
+    is_branch: bool = False
+
+    def fork(self, *, push_dict: bool = False, clone_dicts: bool = False) -> _Scope:
+        if clone_dicts:
+            dicts = [
+                {
+                    dname: {
+                        k: [_DictEntry(e.lineno, e.value, e.consumed) for e in elist]
+                        for k, elist in entries.items()
+                    }
+                    for dname, entries in dscope.items()
+                }
+                for dscope in self.dict_scopes
+            ]
+        elif push_dict:
+            dicts = [*self.dict_scopes, {}]
+        else:
+            dicts = self.dict_scopes
+        return _Scope(
+            dict(self.env), dicts,
+            dict(self.var_family), dict(self.var_classes), dict(self.callables),
+            set(self.argparse_vars), is_branch=clone_dicts,
+        )
 
 
 def _extract_thread_settings(source: str) -> list[_ThreadSetting] | None:
@@ -1886,165 +2334,956 @@ def _extract_thread_settings(source: str) -> list[_ThreadSetting] | None:
     except SyntaxError:
         return None
 
-    bindings: dict[str, set[str | None]] = {}
+    module_alias: dict[str, str] = {}
+    symbol_origin: dict[str, tuple[str, str]] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            lit = _literal_thread_value(node.value)
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    bindings.setdefault(target.id, set()).add(lit)
-                else:
-                    for n in ast.walk(target):
-                        if isinstance(n, ast.Name):
-                            bindings.setdefault(n.id, set()).add(None)
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            if isinstance(node.target, ast.Name):
-                bindings.setdefault(node.target.id, set()).add(
-                    _literal_thread_value(node.value)
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                module_alias[alias.asname or alias.name.split(".")[0]] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                symbol_origin[alias.asname or alias.name] = (node.module, alias.name)
+
+    local_classdefs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+    class_family: dict[str, str] = {}
+    for _ in range(len(local_classdefs) + 1):
+        changed = False
+        for name, cls in local_classdefs.items():
+            if name in class_family:
+                continue
+            for b in cls.bases:
+                bname = b.id if isinstance(b, ast.Name) else (
+                    b.attr if isinstance(b, ast.Attribute) else ""
                 )
-        elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name):
-                bindings.setdefault(node.target.id, set()).add(None)
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            for n in ast.walk(node.target):
-                if isinstance(n, ast.Name):
-                    bindings.setdefault(n.id, set()).add(None)
-        elif isinstance(node, ast.comprehension):
-            for n in ast.walk(node.target):
-                if isinstance(n, ast.Name):
-                    bindings.setdefault(n.id, set()).add(None)
+                fam = class_family.get(bname) or _known_class_family(bname)
+                if fam is None and bname in symbol_origin:
+                    fam = _known_class_family(symbol_origin[bname][1])
+                if fam is not None:
+                    class_family[name] = fam
+                    changed = True
+                    break
+        if not changed:
+            break
 
-    const_names: dict[str, str] = {
-        name: next(iter(vals))
-        for name, vals in bindings.items()
-        if len(vals) == 1 and None not in vals
-    }
-
-    def resolve(node: ast.AST, shadowed: frozenset[str]) -> str | None:
-        lit = _literal_thread_value(node)
-        if lit is not None:
-            return lit
-        if isinstance(node, ast.Name) and node.id not in shadowed:
-            return const_names.get(node.id)
+    def direct_call_family(call: ast.Call) -> str | None:
+        if isinstance(call.func, ast.Name):
+            name = call.func.id
+            if name in class_family:
+                return class_family[name]
+            if name in symbol_origin:
+                mod, orig = symbol_origin[name]
+                root_mod = mod.split(".")[0]
+                if orig in _NATIVE_TRAIN_FUNCS and root_mod in _NATIVE_TRAIN_MODULES:
+                    return _NATIVE_TRAIN_MODULES[root_mod]
+                return _known_class_family(orig)
+            return _known_class_family(name)
+        if isinstance(call.func, ast.Attribute):
+            attr = call.func.attr
+            fam = _known_class_family(attr) or class_family.get(attr)
+            if fam is not None:
+                return fam
+            if attr in _NATIVE_TRAIN_FUNCS and isinstance(call.func.value, ast.Name):
+                base = call.func.value.id
+                mod = module_alias.get(base, base).split(".")[0]
+                if mod in _NATIVE_TRAIN_MODULES:
+                    return _NATIVE_TRAIN_MODULES[mod]
         return None
 
-    settings: list[_ThreadSetting] = []
+    class_attrs: dict[str, dict[str, str]] = {}
+    argparse_defaults: dict[str, str] = {}
 
-    def visit(node: ast.AST, shadowed: frozenset[str]) -> None:
-        if isinstance(node, ast.Call):
-            if _callee_name(node) not in _THREAD_SKIP_CALLEES:
-                for kw in node.keywords:
-                    if kw.arg in _THREAD_PARAMS:
-                        val = resolve(kw.value, shadowed)
-                        if val is not None:
-                            settings.append(_ThreadSetting(kw.value.lineno, kw.arg, val))
-        elif isinstance(node, ast.Dict):
-            for k, v in zip(node.keys, node.values):
-                if (isinstance(k, ast.Constant) and isinstance(k.value, str)
-                        and k.value in _THREAD_PARAMS):
-                    val = resolve(v, shadowed)
+    def resolve(node: ast.AST | None, scope: _Scope, *, env: dict[str, str | None] | None = None) -> str | None:
+        return _resolve_thread_expr(
+            node,
+            scope.env if env is None else env,
+            class_attrs,
+            scope.var_classes,
+            argparse_defaults,
+            scope.argparse_vars,
+        )
+
+    def record_class_attrs(cls: ast.ClassDef, outer_env: dict[str, str | None]) -> None:
+        cls_env = class_attrs.setdefault(cls.name, {})
+        merged = {**outer_env, **cls_env}
+        for stmt in cls.body:
+            if isinstance(stmt, ast.Assign) and stmt.value is not None:
+                for t in stmt.targets:
+                    pairs = _unpack_assign_pairs(t, stmt.value)
+                    resolved = [
+                        (names, _resolve_thread_expr(rhs, merged, class_attrs, {}, argparse_defaults, set()))
+                        for names, rhs in pairs
+                    ]
+                    for names, val in resolved:
+                        for name in names:
+                            merged[name] = val
+                            if val is not None:
+                                cls_env[name] = val
+                            else:
+                                cls_env.pop(name, None)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                if isinstance(stmt.target, ast.Name):
+                    val = _resolve_thread_expr(
+                        stmt.value, merged, class_attrs, {}, argparse_defaults, set()
+                    )
+                    merged[stmt.target.id] = val
                     if val is not None:
-                        settings.append(_ThreadSetting(v.lineno, k.value, val))
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if (isinstance(target, ast.Subscript)
-                        and isinstance(target.slice, ast.Constant)
-                        and isinstance(target.slice.value, str)
-                        and target.slice.value in _THREAD_PARAMS):
-                    val = resolve(node.value, shadowed)
+                        cls_env[stmt.target.id] = val
+                    else:
+                        cls_env.pop(stmt.target.id, None)
+
+    def record_argparse(
+        call: ast.Call, env: dict[str, str | None], var_classes: dict[str, str], argparse_vars: set[str]
+    ) -> None:
+        if _callee_name(call) != "add_argument":
+            return
+        dest = _argparse_dest(call)
+        if not dest:
+            return
+        for kw in call.keywords:
+            if kw.arg == "default":
+                val = _resolve_thread_expr(
+                    kw.value, env, class_attrs, var_classes, argparse_defaults, argparse_vars
+                )
+                if val is not None:
+                    argparse_defaults[dest] = val
+
+    for cls in local_classdefs.values():
+        record_class_attrs(cls, {})
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            record_argparse(node, {}, {}, set())
+
+    def build_callable_spec(
+        args: ast.arguments,
+        body_nodes: list[ast.AST],
+        *,
+        drop_first: bool = False,
+        base_family: str | None = None,
+        init_fn: ast.FunctionDef | None = None,
+        def_env: dict[str, str | None] | None = None,
+    ) -> _CallableSpec:
+        pos_args = list(args.posonlyargs) + list(args.args)
+        pos_defaults: list[ast.AST | None] = [None] * (
+            len(pos_args) - len(args.defaults)
+        ) + list(args.defaults)
+        if drop_first and pos_args:
+            pos_args = pos_args[1:]
+            pos_defaults = pos_defaults[1:]
+
+        attr_to_param: dict[str, str] = {}
+        if init_fn is not None:
+            for sub in ast.walk(init_fn):
+                if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Name):
+                    for t in sub.targets:
+                        if (isinstance(t, ast.Attribute)
+                                and isinstance(t.value, ast.Name)
+                                and t.value.id == "self"):
+                            attr_to_param[t.attr] = sub.value.id
+
+        body_fams: list[str] = [base_family] if base_family is not None else []
+        param_targets: dict[str, list[tuple[str | None, str, bool]]] = {}
+
+        def _ref_param(expr: ast.AST) -> str | None:
+            if isinstance(expr, ast.Name):
+                return expr.id
+            if (isinstance(expr, ast.Attribute)
+                    and isinstance(expr.value, ast.Name)
+                    and expr.value.id == "self"):
+                return attr_to_param.get(expr.attr)
+            return None
+
+        for root in body_nodes:
+            for sub in ast.walk(root):
+                if isinstance(sub, ast.Call):
+                    cfam = direct_call_family(sub)
+                    if cfam is not None and cfam not in body_fams:
+                        body_fams.append(cfam)
+                    for kw in sub.keywords:
+                        if kw.arg in _THREAD_PARAMS:
+                            pname = _ref_param(kw.value)
+                            if pname is not None:
+                                entry = (cfam, kw.arg, cfam is not None)
+                                targets = param_targets.setdefault(pname, [])
+                                if entry not in targets:
+                                    targets.append(entry)
+
+        body_fams_tuple = tuple(body_fams)
+        specs: list[_ParamSpec] = []
+
+        def add_param(pname: str, pos_idx: int | None, default: ast.AST | None) -> None:
+            targets = param_targets.get(pname)
+            if not targets and pname not in _THREAD_PARAMS:
+                return
+            if not targets:
+                if len(body_fams_tuple) == 1:
+                    targets = [(body_fams_tuple[0], pname, base_family is not None)]
+                else:
+                    targets = [(None, pname, False)]
+            specs.append(_ParamSpec(pname, pos_idx, default, tuple(targets)))
+
+        for idx, (arg, default) in enumerate(zip(pos_args, pos_defaults)):
+            add_param(arg.arg, idx, default)
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+            add_param(arg.arg, None, default)
+        return _CallableSpec(tuple(specs), body_fams_tuple, def_env)
+
+    top_callables: dict[str, _CallableSpec] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_callables[stmt.name] = build_callable_spec(stmt.args, stmt.body)
+        elif isinstance(stmt, ast.ClassDef):
+            init_fn = _method(stmt, "__init__")
+            if init_fn is not None:
+                methods = [m for m in stmt.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                top_callables[stmt.name] = build_callable_spec(
+                    init_fn.args, methods, drop_first=True,
+                    base_family=class_family.get(stmt.name), init_fn=init_fn,
+                )
+
+    settings: list[_ThreadSetting] = []
+    handled_nodes: set[int] = set()
+
+    def lookup_dict(name: str, scope: _Scope) -> dict[str, list[_DictEntry]] | None:
+        for dscope in reversed(scope.dict_scopes):
+            if name in dscope:
+                return dscope[name]
+        return None
+
+    def get_or_create_dict(name: str, scope: _Scope) -> dict[str, list[_DictEntry]]:
+        d = lookup_dict(name, scope)
+        if d is None:
+            d = {}
+            scope.dict_scopes[-1][name] = d
+        return d
+
+    def flush_dict(entries: dict[str, list[_DictEntry]]) -> None:
+        for param, elist in entries.items():
+            for entry in elist:
+                if not entry.consumed:
+                    settings.append(
+                        _ThreadSetting(entry.lineno, param, entry.value, family=None, validate_param=False)
+                    )
+                    entry.consumed = True
+
+    def copy_dict_entries(src: dict[str, list[_DictEntry]] | None, dst: dict[str, list[_DictEntry]]) -> None:
+        if not src:
+            return
+        for pk, elist in src.items():
+            copied: list[_DictEntry] = []
+            for entry in elist:
+                entry.consumed = True
+                copied.append(_DictEntry(entry.lineno, entry.value))
+            dst[pk] = copied
+
+    def extract_dict_node(node: ast.AST, scope: _Scope) -> dict[str, list[_DictEntry]] | None:
+        if isinstance(node, ast.Dict):
+            out: dict[str, list[_DictEntry]] = {}
+            for k, v in zip(node.keys, node.values):
+                if k is None:
+                    if isinstance(v, ast.Name):
+                        copy_dict_entries(lookup_dict(v.id, scope), out)
+                    elif isinstance(v, ast.Dict):
+                        sub = extract_dict_node(v, scope)
+                        if sub:
+                            out.update(sub)
+                elif isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value in _THREAD_PARAMS:
+                    val = resolve(v, scope)
+                    if val is not None:
+                        out[k.value] = [_DictEntry(v.lineno, val)]
+                    else:
+                        out.pop(k.value, None)
+            return out
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+            out = {}
+            for kw in node.keywords:
+                if kw.arg is None and isinstance(kw.value, ast.Name):
+                    copy_dict_entries(lookup_dict(kw.value.id, scope), out)
+                elif kw.arg in _THREAD_PARAMS:
+                    val = resolve(kw.value, scope)
+                    if val is not None:
+                        out[kw.arg] = [_DictEntry(kw.value.lineno, val)]
+                    else:
+                        out.pop(kw.arg, None)
+            return out
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "copy" and not node.args and not node.keywords
+                and isinstance(node.func.value, ast.Name)):
+            src = lookup_dict(node.func.value.id, scope)
+            if src is not None:
+                out = {}
+                copy_dict_entries(src, out)
+                return out
+        return None
+
+    def invalidate_target_names(target: ast.AST, scope: _Scope) -> None:
+        if isinstance(target, ast.Name):
+            scope.env[target.id] = None
+            scope.var_family.pop(target.id, None)
+            scope.var_classes.pop(target.id, None)
+            scope.argparse_vars.discard(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                invalidate_target_names(elt, scope)
+        elif isinstance(target, ast.Starred):
+            invalidate_target_names(target.value, scope)
+
+    def emit_dict_for_family(
+        entries: dict[str, list[_DictEntry]],
+        family: str | None,
+        callee: str | None,
+        *,
+        validate_param: bool,
+        skip_keys: set[str] = frozenset(),
+        contract_search: bool = False,
+    ) -> None:
+        for param, elist in entries.items():
+            for entry in elist:
+                entry.consumed = True
+                if param in skip_keys:
+                    continue
+                if contract_search and param == "n_jobs" and entry.value == "1":
+                    continue
+                settings.append(
+                    _ThreadSetting(
+                        entry.lineno, param, entry.value,
+                        family=family, callee=callee, validate_param=validate_param,
+                    )
+                )
+
+    def consume_dict_expr(
+        expr: ast.AST,
+        scope: _Scope,
+        family: str | None,
+        callee: str | None,
+        *,
+        validate_param: bool,
+        skip_keys: set[str] = frozenset(),
+        contract_search: bool = False,
+    ) -> None:
+        if isinstance(expr, ast.Name):
+            d = lookup_dict(expr.id, scope)
+            if d:
+                emit_dict_for_family(
+                    d, family, callee, validate_param=validate_param,
+                    skip_keys=skip_keys, contract_search=contract_search,
+                )
+        else:
+            sub = extract_dict_node(expr, scope)
+            if sub is not None:
+                handled_nodes.add(id(expr))
+                emit_dict_for_family(
+                    sub, family, callee, validate_param=validate_param,
+                    skip_keys=skip_keys, contract_search=contract_search,
+                )
+
+    def walk_call_children(call: ast.Call, scope: _Scope, *, skip_thread_kws: bool = False) -> None:
+        if isinstance(call.func, ast.Attribute):
+            walk_expr(call.func.value, scope)
+        elif isinstance(call.func, ast.Lambda):
+            walk_expr(call.func, scope)
+        for arg in call.args:
+            walk_expr(arg, scope)
+        for kw in call.keywords:
+            if not (skip_thread_kws and kw.arg in _THREAD_PARAMS):
+                walk_expr(kw.value, scope)
+
+    def walk_expr(node: ast.AST | None, scope: _Scope) -> None:
+        if node is None:
+            return
+        if isinstance(node, ast.Call):
+            visit_call(node, scope)
+            return
+        if isinstance(node, ast.Dict):
+            if id(node) not in handled_nodes:
+                entries = extract_dict_node(node, scope) or {}
+                for param, elist in entries.items():
+                    for entry in elist:
+                        settings.append(
+                            _ThreadSetting(entry.lineno, param, entry.value, family=None, validate_param=False)
+                        )
+            for k, v in zip(node.keys, node.values):
+                walk_expr(k, scope)
+                walk_expr(v, scope)
+            return
+        if isinstance(node, ast.Lambda):
+            for d in (*node.args.defaults, *node.args.kw_defaults):
+                walk_expr(d, scope)
+            sub = scope.fork(push_dict=True)
+            for p in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                sub.env[p.arg] = None
+            if node.args.vararg:
+                sub.env[node.args.vararg.arg] = None
+            if node.args.kwarg:
+                sub.env[node.args.kwarg.arg] = None
+            walk_expr(node.body, sub)
+            for entries in sub.dict_scopes[-1].values():
+                flush_dict(entries)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            sub = scope.fork()
+            for gen in node.generators:
+                walk_expr(gen.iter, sub)
+                invalidate_target_names(gen.target, sub)
+                for if_expr in gen.ifs:
+                    walk_expr(if_expr, sub)
+            if isinstance(node, ast.DictComp):
+                walk_expr(node.key, sub)
+                walk_expr(node.value, sub)
+            else:
+                walk_expr(node.elt, sub)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_expr(child, scope)
+
+    def visit_call(call: ast.Call, scope: _Scope) -> None:
+        if id(call) in handled_nodes:
+            walk_call_children(call, scope)
+            return
+
+        callee = _callee_name(call)
+        record_argparse(call, scope.env, scope.var_classes, scope.argparse_vars)
+
+        if callee in _OUTER_CV_CALLEES:
+            walk_call_children(call, scope, skip_thread_kws=True)
+            return
+
+        explicit_names = {kw.arg for kw in call.keywords if kw.arg is not None}
+
+        if callee in _CONTRACT_SEARCH_CALLEES:
+            for kw in call.keywords:
+                if kw.arg is None:
+                    consume_dict_expr(
+                        kw.value, scope, callee, callee,
+                        validate_param=False, skip_keys=explicit_names, contract_search=True,
+                    )
+                elif kw.arg in _THREAD_PARAMS:
+                    val = resolve(kw.value, scope)
+                    if val is not None and not (kw.arg == "n_jobs" and val == "1"):
+                        settings.append(
+                            _ThreadSetting(
+                                kw.value.lineno, kw.arg, val,
+                                family=callee, callee=callee, validate_param=False,
+                            )
+                        )
+            walk_call_children(call, scope)
+            return
+
+        if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            recv, attr = call.func.value.id, call.func.attr
+            if attr == "setdefault" and len(call.args) >= 2:
+                key_node, val_node = call.args[0], call.args[1]
+                if (isinstance(key_node, ast.Constant)
+                        and isinstance(key_node.value, str)
+                        and key_node.value in _THREAD_PARAMS):
+                    val = resolve(val_node, scope)
+                    if val is not None:
+                        d = get_or_create_dict(recv, scope)
+                        if key_node.value not in d:
+                            d[key_node.value] = [_DictEntry(val_node.lineno, val)]
+                walk_call_children(call, scope)
+                return
+            if attr == "update":
+                d = get_or_create_dict(recv, scope)
+                if call.args:
+                    first = call.args[0]
+                    if isinstance(first, ast.Dict):
+                        handled_nodes.add(id(first))
+                        d.update(extract_dict_node(first, scope) or {})
+                    elif isinstance(first, ast.Name):
+                        copy_dict_entries(lookup_dict(first.id, scope), d)
+                for kw in call.keywords:
+                    if kw.arg in _THREAD_PARAMS:
+                        val = resolve(kw.value, scope)
+                        if val is not None:
+                            d[kw.arg] = [_DictEntry(kw.value.lineno, val)]
+                        else:
+                            d.pop(kw.arg, None)
+                walk_call_children(call, scope)
+                return
+            if attr == "set_params":
+                fam = scope.var_family.get(recv)
+                for kw in call.keywords:
+                    if kw.arg is None:
+                        consume_dict_expr(
+                            kw.value, scope, fam, recv,
+                            validate_param=(fam is not None), skip_keys=explicit_names,
+                        )
+                    elif kw.arg in _THREAD_PARAMS:
+                        val = resolve(kw.value, scope)
+                        if val is not None:
+                            settings.append(
+                                _ThreadSetting(
+                                    kw.value.lineno, kw.arg, val,
+                                    family=fam, callee=recv, validate_param=(fam is not None),
+                                )
+                            )
+                walk_call_children(call, scope)
+                return
+
+        spec: _CallableSpec | None = None
+        if isinstance(call.func, ast.Lambda):
+            spec = build_callable_spec(call.func.args, [call.func.body], def_env=dict(scope.env))
+        elif isinstance(call.func, ast.Name) and call.func.id in scope.callables:
+            spec = scope.callables[call.func.id]
+
+        direct_fam = direct_call_family(call)
+        if direct_fam in ("xgb", "lgbm") and callee in _NATIVE_TRAIN_FUNCS:
+            params_node = call.args[0] if call.args else next(
+                (kw.value for kw in call.keywords if kw.arg == "params"), None
+            )
+            if params_node is not None:
+                consume_dict_expr(params_node, scope, direct_fam, callee, validate_param=True)
+
+        unpack_fam = direct_fam or (
+            spec.body_families[0] if spec and len(spec.body_families) == 1 else None
+        )
+        for kw in call.keywords:
+            if kw.arg is None:
+                consume_dict_expr(
+                    kw.value, scope, unpack_fam, callee,
+                    validate_param=(direct_fam is not None), skip_keys=explicit_names,
+                )
+
+        if spec is not None:
+            has_star = any(isinstance(a, ast.Starred) for a in call.args) or any(
+                kw.arg is None for kw in call.keywords
+            )
+            kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+            handled_kws: set[str] = set()
+            for p in spec.params:
+                val: str | None = None
+                lineno = call.lineno
+                if p.name in kw_map:
+                    handled_kws.add(p.name)
+                    val = resolve(kw_map[p.name], scope)
+                    lineno = kw_map[p.name].lineno
+                elif p.pos_index is not None and not has_star and p.pos_index < len(call.args):
+                    arg_node = call.args[p.pos_index]
+                    val = resolve(arg_node, scope)
+                    lineno = arg_node.lineno
+                elif not has_star and p.default is not None:
+                    default_env = spec.def_env if spec.def_env is not None else scope.env
+                    val = resolve(p.default, scope, env=default_env)
+                if val is not None:
+                    for tfam, tparam, tvp in p.targets:
+                        settings.append(
+                            _ThreadSetting(
+                                lineno, tparam, val,
+                                family=tfam, callee=callee, validate_param=tvp,
+                            )
+                        )
+            for kw in call.keywords:
+                if kw.arg in _THREAD_PARAMS and kw.arg not in handled_kws:
+                    val = resolve(kw.value, scope)
                     if val is not None:
                         settings.append(
-                            _ThreadSetting(node.value.lineno, target.slice.value, val)
+                            _ThreadSetting(
+                                kw.value.lineno, kw.arg, val,
+                                family=unpack_fam, callee=callee,
+                                validate_param=(direct_fam is not None),
+                            )
                         )
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            args = node.args
-            positional = [*args.posonlyargs, *args.args]
-            for arg, default in zip(
-                positional[len(positional) - len(args.defaults):], args.defaults
-            ):
-                if arg.arg in _THREAD_PARAMS:
-                    val = resolve(default, shadowed)
+            if len(spec.body_families) == 1:
+                for arg in (*call.args, *(kw.value for kw in call.keywords if kw.arg is not None)):
+                    if isinstance(arg, ast.Name):
+                        d = lookup_dict(arg.id, scope)
+                        if d:
+                            emit_dict_for_family(
+                                d, spec.body_families[0], callee, validate_param=False
+                            )
+        else:
+            for kw in call.keywords:
+                if kw.arg in _THREAD_PARAMS:
+                    val = resolve(kw.value, scope)
                     if val is not None:
-                        settings.append(_ThreadSetting(default.lineno, arg.arg, val))
-            for arg, default in zip(args.kwonlyargs, args.kw_defaults):
-                if default is not None and arg.arg in _THREAD_PARAMS:
-                    val = resolve(default, shadowed)
-                    if val is not None:
-                        settings.append(_ThreadSetting(default.lineno, arg.arg, val))
-            param_names = {
-                a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
-            }
-            if args.vararg:
-                param_names.add(args.vararg.arg)
-            if args.kwarg:
-                param_names.add(args.kwarg.arg)
-            body_shadowed = shadowed | param_names
-            for child in node.decorator_list:
-                visit(child, shadowed)
-            for child in args.defaults:
-                visit(child, shadowed)
-            for child in args.kw_defaults:
-                if child is not None:
-                    visit(child, shadowed)
-            for stmt in node.body:
-                visit(stmt, body_shadowed)
-            return
-        elif isinstance(node, ast.Lambda):
-            args = node.args
-            param_names = {
-                a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
-            }
-            if args.vararg:
-                param_names.add(args.vararg.arg)
-            if args.kwarg:
-                param_names.add(args.kwarg.arg)
-            for child in args.defaults:
-                visit(child, shadowed)
-            for child in args.kw_defaults:
-                if child is not None:
-                    visit(child, shadowed)
-            visit(node.body, shadowed | param_names)
-            return
+                        settings.append(
+                            _ThreadSetting(
+                                kw.value.lineno, kw.arg, val,
+                                family=direct_fam, callee=callee,
+                                validate_param=(direct_fam is not None),
+                            )
+                        )
 
-        for child in ast.iter_child_nodes(node):
-            visit(child, shadowed)
+        walk_call_children(call, scope)
 
-    visit(tree, frozenset())
+    def infer_expr_family(expr: ast.AST, scope: _Scope) -> str | None:
+        if not isinstance(expr, ast.Call):
+            return None
+        fam = direct_call_family(expr)
+        if fam is not None:
+            return fam
+        if isinstance(expr.func, ast.Name) and expr.func.id in scope.callables:
+            bfams = scope.callables[expr.func.id].body_families
+            if len(bfams) == 1:
+                return bfams[0]
+        if (isinstance(expr.func, ast.Attribute)
+                and expr.func.attr in ("fit", "set_params", "set_output")):
+            recv = expr.func.value
+            if isinstance(recv, ast.Name):
+                return scope.var_family.get(recv.id)
+            return infer_expr_family(recv, scope)
+        return None
+
+    def bind_name(
+        name: str,
+        rhs: ast.AST,
+        resolved_val: str | None,
+        pre_dict: dict[str, list[_DictEntry]] | None,
+        scope: _Scope,
+    ) -> None:
+        old_dict = scope.dict_scopes[-1].pop(name, None)
+        if old_dict is not None and not scope.is_branch:
+            flush_dict(old_dict)
+        scope.env[name] = resolved_val
+        scope.var_family.pop(name, None)
+        scope.var_classes.pop(name, None)
+        scope.argparse_vars.discard(name)
+        if name in scope.callables and name not in top_callables:
+            scope.callables.pop(name, None)
+
+        if pre_dict is not None:
+            scope.dict_scopes[-1][name] = pre_dict
+        elif isinstance(rhs, ast.Lambda):
+            scope.callables[name] = build_callable_spec(rhs.args, [rhs.body], def_env=dict(scope.env))
+        elif isinstance(rhs, ast.Call):
+            if _callee_name(rhs) in ("parse_args", "parse_known_args"):
+                scope.argparse_vars.add(name)
+            fam = infer_expr_family(rhs, scope)
+            if fam is not None:
+                scope.var_family[name] = fam
+            cname = _callee_name(rhs)
+            if cname in local_classdefs:
+                scope.var_classes[name] = cname
+
+    def emit_attr_write(target: ast.Attribute, value: ast.AST, scope: _Scope) -> None:
+        if target.attr not in _THREAD_PARAMS:
+            return
+        val = resolve(value, scope)
+        if val is None:
+            return
+        base_name = target.value.id if isinstance(target.value, ast.Name) else None
+        fam = scope.var_family.get(base_name) if base_name else None
+        settings.append(
+            _ThreadSetting(
+                value.lineno, target.attr, val,
+                family=fam, callee=base_name, validate_param=(fam is not None),
+            )
+        )
+
+    def walk_func_body(
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        scope: _Scope,
+        *,
+        self_family: str | None = None,
+    ) -> None:
+        sub = scope.fork(push_dict=True)
+        for p in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+            sub.env[p.arg] = None
+        if fn.args.vararg:
+            sub.env[fn.args.vararg.arg] = None
+        if fn.args.kwarg:
+            sub.env[fn.args.kwarg.arg] = None
+        if self_family is not None:
+            sub.var_family["self"] = self_family
+        walk_block(fn.body, sub)
+        for entries in sub.dict_scopes[-1].values():
+            flush_dict(entries)
+
+    def walk_class_methods(cls: ast.ClassDef, scope: _Scope) -> None:
+        spec = scope.callables.get(cls.name)
+        self_fam = class_family.get(cls.name) or (
+            spec.body_families[0] if spec and len(spec.body_families) == 1 else None
+        )
+        for item in cls.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for node in (*item.decorator_list, *item.args.defaults, *item.args.kw_defaults):
+                    walk_expr(node, scope)
+                walk_func_body(item, scope, self_family=self_fam)
+
+    def walk_block(stmts: list[ast.stmt], scope: _Scope, *, defer_defs: bool = False) -> None:
+        deferred: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scope.callables[stmt.name] = build_callable_spec(
+                    stmt.args, stmt.body, def_env=dict(scope.env)
+                )
+                for node in (*stmt.decorator_list, *stmt.args.defaults, *stmt.args.kw_defaults):
+                    walk_expr(node, scope)
+                if defer_defs:
+                    deferred.append(stmt)
+                else:
+                    walk_func_body(stmt, scope)
+            elif isinstance(stmt, ast.ClassDef):
+                record_class_attrs(stmt, scope.env)
+                init_fn = _method(stmt, "__init__")
+                if init_fn is not None:
+                    methods = [m for m in stmt.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                    scope.callables[stmt.name] = build_callable_spec(
+                        init_fn.args, methods, drop_first=True,
+                        base_family=class_family.get(stmt.name),
+                        init_fn=init_fn, def_env=dict(scope.env),
+                    )
+                for dec in stmt.decorator_list:
+                    walk_expr(dec, scope)
+                if defer_defs:
+                    deferred.append(stmt)
+                else:
+                    walk_class_methods(stmt, scope)
+            elif isinstance(stmt, ast.Assign):
+                prepared: list[tuple[ast.AST, list[tuple[set[str], ast.AST, str | None, dict[str, list[_DictEntry]] | None]]]] = []
+                for target in stmt.targets:
+                    if isinstance(target, (ast.Subscript, ast.Attribute)):
+                        prepared.append((target, []))
+                        continue
+                    pairs = _unpack_assign_pairs(target, stmt.value)
+                    items: list[tuple[set[str], ast.AST, str | None, dict[str, list[_DictEntry]] | None]] = []
+                    for names, rhs in pairs:
+                        pre_dict = extract_dict_node(rhs, scope)
+                        if pre_dict is not None:
+                            handled_nodes.add(id(rhs))
+                        items.append((names, rhs, resolve(rhs, scope), pre_dict))
+                    prepared.append((target, items))
+
+                walk_expr(stmt.value, scope)
+
+                for target, items in prepared:
+                    if isinstance(target, ast.Subscript):
+                        walk_expr(target.value, scope)
+                        walk_expr(target.slice, scope)
+                        if (isinstance(target.slice, ast.Constant)
+                                and isinstance(target.slice.value, str)
+                                and target.slice.value in _THREAD_PARAMS):
+                            val = resolve(stmt.value, scope)
+                            if isinstance(target.value, ast.Name):
+                                d = get_or_create_dict(target.value.id, scope)
+                                if val is not None:
+                                    d[target.slice.value] = [_DictEntry(stmt.value.lineno, val)]
+                                else:
+                                    d.pop(target.slice.value, None)
+                            elif val is not None:
+                                settings.append(
+                                    _ThreadSetting(
+                                        stmt.value.lineno, target.slice.value, val,
+                                        family=None, validate_param=False,
+                                    )
+                                )
+                    elif isinstance(target, ast.Attribute):
+                        walk_expr(target.value, scope)
+                        emit_attr_write(target, stmt.value, scope)
+                    elif items:
+                        for names, rhs, val, pre_dict in items:
+                            for name in names:
+                                bind_name(name, rhs, val, pre_dict, scope)
+                    else:
+                        invalidate_target_names(target, scope)
+                        if (isinstance(stmt.value, ast.Call)
+                                and _callee_name(stmt.value) == "parse_known_args"
+                                and isinstance(target, (ast.Tuple, ast.List))
+                                and target.elts and isinstance(target.elts[0], ast.Name)):
+                            scope.argparse_vars.add(target.elts[0].id)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                pre_dict = None
+                if isinstance(stmt.target, ast.Name):
+                    pre_dict = extract_dict_node(stmt.value, scope)
+                    if pre_dict is not None:
+                        handled_nodes.add(id(stmt.value))
+                val = resolve(stmt.value, scope)
+                walk_expr(stmt.value, scope)
+                if isinstance(stmt.target, ast.Name):
+                    bind_name(stmt.target.id, stmt.value, val, pre_dict, scope)
+                elif isinstance(stmt.target, ast.Attribute):
+                    emit_attr_write(stmt.target, stmt.value, scope)
+            elif isinstance(stmt, ast.AugAssign):
+                walk_expr(stmt.value, scope)
+                if isinstance(stmt.target, ast.Name):
+                    cur = scope.env.get(stmt.target.id)
+                    rhs = resolve(stmt.value, scope)
+                    scope.env[stmt.target.id] = (
+                        _eval_thread_binop(stmt.op, cur, rhs)
+                        if cur is not None and rhs is not None else None
+                    )
+            elif isinstance(stmt, ast.If):
+                walk_expr(stmt.test, scope)
+                then_scope = scope.fork(clone_dicts=True)
+                else_scope = scope.fork(clone_dicts=True)
+                walk_block(stmt.body, then_scope)
+                walk_block(stmt.orelse, else_scope)
+                for k in (set(then_scope.env) | set(else_scope.env)):
+                    tv, ev = then_scope.env.get(k), else_scope.env.get(k)
+                    if tv == ev:
+                        scope.env[k] = tv
+                    elif not stmt.orelse and k not in scope.env:
+                        scope.env[k] = tv
+                    elif scope.env.get(k) != tv or scope.env.get(k) != ev:
+                        scope.env[k] = None
+                for k, fv in then_scope.var_family.items():
+                    if not stmt.orelse or else_scope.var_family.get(k) == fv:
+                        scope.var_family[k] = fv
+                scope.argparse_vars |= then_scope.argparse_vars | else_scope.argparse_vars
+                for lvl in range(len(scope.dict_scopes)):
+                    base_d = scope.dict_scopes[lvl]
+                    t_d = then_scope.dict_scopes[lvl]
+                    e_d = else_scope.dict_scopes[lvl]
+                    for dname in (set(base_d) | set(t_d) | set(e_d)):
+                        merged_entries: dict[str, list[_DictEntry]] = {}
+                        for branch_d in (t_d.get(dname, {}), e_d.get(dname, {})):
+                            for pk, elist in branch_d.items():
+                                dst = merged_entries.setdefault(pk, [])
+                                for entry in elist:
+                                    existing = next(
+                                        (x for x in dst if x.lineno == entry.lineno and x.value == entry.value),
+                                        None,
+                                    )
+                                    if existing is None:
+                                        dst.append(_DictEntry(entry.lineno, entry.value, entry.consumed))
+                                    elif entry.consumed:
+                                        existing.consumed = True
+                        if merged_entries:
+                            base_d[dname] = merged_entries
+                        else:
+                            base_d.pop(dname, None)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    walk_expr(item.context_expr, scope)
+                    if item.optional_vars is not None:
+                        invalidate_target_names(item.optional_vars, scope)
+                walk_block(stmt.body, scope)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                walk_expr(stmt.iter, scope)
+                invalidate_target_names(stmt.target, scope)
+                walk_block(stmt.body, scope)
+                walk_block(stmt.orelse, scope)
+            elif isinstance(stmt, ast.While):
+                walk_expr(stmt.test, scope)
+                walk_block(stmt.body, scope)
+                walk_block(stmt.orelse, scope)
+            elif isinstance(stmt, ast.Try):
+                walk_block(stmt.body, scope)
+                for h in stmt.handlers:
+                    if h.name:
+                        scope.env[h.name] = None
+                    walk_block(h.body, scope)
+                walk_block(stmt.orelse, scope)
+                walk_block(stmt.finalbody, scope)
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    walk_expr(child, scope)
+
+        for node in deferred:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk_func_body(node, scope)
+            elif isinstance(node, ast.ClassDef):
+                walk_class_methods(node, scope)
+
+    root_scope = _Scope({}, [{}], {}, {}, dict(top_callables), set())
+    walk_block(tree.body, root_scope, defer_defs=True)
+    for entries in root_scope.dict_scopes[0].values():
+        flush_dict(entries)
     return settings
 
 
 def _thread_arg_check(source: str, original: str | None) -> list[tuple[str, str]]:
-    if not original:
-        return []
-    orig_settings = _extract_thread_settings(original)
     cand_settings = _extract_thread_settings(source)
-    if orig_settings is None or cand_settings is None:
+    if cand_settings is None:
         return []
-    orig_values = {s.value for s in orig_settings}
-    cand_values = {s.value for s in cand_settings}
+
     out: list[tuple[str, str]] = []
-    seen: set[tuple[int, str, str]] = set()
-    for s in cand_settings:
-        if s.value in orig_values:
+    seen_errors: set[tuple[int, str, str]] = set()
+    invalid_or_contract: set[int] = set()
+
+    for idx, s in enumerate(cand_settings):
+        if s.family in _CONTRACT_SEARCH_CALLEES:
+            invalid_or_contract.add(idx)
+            key = (s.lineno, s.param, s.value)
+            if key not in seen_errors:
+                seen_errors.add(key)
+                out.append((ERROR, f"line {s.lineno}: {s.callee}({s.param}={s.value}) "
+                            "violates the output contract; always pass `n_jobs=1` to "
+                            f"`{s.callee}()` so outer grid search never competes with "
+                            "inner estimator threading."))
             continue
+        if (s.validate_param and s.family in _VALID_FAMILY_THREAD_PARAMS
+                and s.param not in _VALID_FAMILY_THREAD_PARAMS[s.family]):
+            invalid_or_contract.add(idx)
+            key = (s.lineno, s.param, s.value)
+            if key not in seen_errors:
+                seen_errors.add(key)
+                valid = ", ".join(sorted(_VALID_FAMILY_THREAD_PARAMS[s.family]))
+                out.append((ERROR, f"line {s.lineno}: {s.param}={s.value} is not a valid "
+                            f"thread parameter for {s.family} (use {valid})."))
+
+    if not original:
+        return out
+    orig_settings = _extract_thread_settings(original)
+    if orig_settings is None:
+        return out
+
+    orig_by_family: dict[str, set[str]] = {}
+    orig_wildcard: set[str] = set()
+    for s in orig_settings:
+        if s.family in _CONTRACT_SEARCH_CALLEES:
+            continue
+        if s.family is None:
+            orig_wildcard.add(s.value)
+        else:
+            orig_by_family.setdefault(s.family, set()).add(s.value)
+    orig_all_values = set(orig_wildcard).union(*orig_by_family.values())
+
+    for idx, s in enumerate(cand_settings):
+        if idx in invalid_or_contract:
+            continue
+        if s.family is not None:
+            allowed = orig_by_family.get(s.family, set()) | orig_wildcard
+            if s.value in allowed:
+                continue
+            fam_orig = orig_by_family.get(s.family, set())
+            orig_desc = (
+                f"original sets {', '.join(sorted(fam_orig))} for {s.family}"
+                if fam_orig else (
+                    f"original sets no thread arguments for {s.family}"
+                    if orig_all_values else "original sets no thread arguments"
+                )
+            )
+        else:
+            if s.value in orig_all_values:
+                continue
+            orig_desc = (
+                f"original sets {', '.join(sorted(orig_all_values))}"
+                if orig_all_values else "original sets no thread arguments"
+            )
         key = (s.lineno, s.param, s.value)
-        if key in seen:
+        if key in seen_errors:
             continue
-        seen.add(key)
-        orig_desc = (
-            f"original sets {', '.join(sorted(orig_values))}"
-            if orig_values else "original sets no thread arguments"
-        )
+        seen_errors.add(key)
         out.append((ERROR, f"line {s.lineno}: {s.param}={s.value} does not match "
                     f"the original ({orig_desc}). Never silently add or alter "
                     "thread caps; doing so distorts runtime benchmarks and "
                     "parallel floating-point reductions."))
-    dropped = sorted(orig_values - cand_values)
-    if dropped:
-        out.append((WARNING, f"original sets thread value(s) {', '.join(dropped)} "
+
+    cand_by_family: dict[str, set[str]] = {}
+    cand_wildcard: set[str] = set()
+    for s in cand_settings:
+        if s.family in _CONTRACT_SEARCH_CALLEES:
+            continue
+        if s.family is None:
+            cand_wildcard.add(s.value)
+        else:
+            cand_by_family.setdefault(s.family, set()).add(s.value)
+    cand_all_values = set(cand_wildcard).union(*cand_by_family.values())
+
+    for fam, vals in sorted(orig_by_family.items()):
+        dropped = sorted(vals - cand_by_family.get(fam, set()) - cand_wildcard)
+        if dropped:
+            out.append((WARNING, f"original sets thread value(s) {', '.join(dropped)} "
+                        f"for {fam} that were dropped in this conversion. Preserve "
+                        "the original's thread parameters (`n_jobs`, `thread_count`, "
+                        "`nthread`, `num_threads`, `num_thread`)."))
+    dropped_wild = sorted(orig_wildcard - cand_all_values)
+    if dropped_wild:
+        out.append((WARNING, f"original sets thread value(s) {', '.join(dropped_wild)} "
                     "that were dropped in this conversion. Preserve the original's "
                     "thread parameters (`n_jobs`, `thread_count`, `nthread`, "
-                    "`num_threads`)."))
+                    "`num_threads`, `num_thread`)."))
     return out
 
 
