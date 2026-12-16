@@ -40,6 +40,9 @@ step on its own training rows.
 Your job is a FAITHFUL TRANSLATION, not a redesign:
 
 * Keep the original's model family and every hyperparameter value.
+* Never silently add, drop, or alter thread parameters (`n_jobs`, `thread_count`,
+  `nthread`, `num_threads`) relative to the original, except the output contract's
+  `make_grid_search(n_jobs=1, ...)`.
 * Keep the original's features and preprocessing semantics, and the original's
   metric and number of folds.
 * Express the original's validation scheme as the CV splitter on
@@ -177,6 +180,18 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
   Never disguise a keyword argument to slip past a rule -- no `"eval" + "_set"`,
   no `**{"early_stopping_rounds": 50}` spelling. If a kwarg feels like it needs
   hiding, you are reaching for the wrong pattern; reach for `GetXY` instead.
+* **Translate native `xgb.train` and `lgb.train` to bare sklearn-API estimators.**
+  Route `xgb.train(...)` and `lgb.train(...)` to bare `XGBRegressor` /
+  `XGBClassifier` and `LGBMRegressor` / `LGBMClassifier` with `GetXY` and
+  `fit_kwargs` instead of writing custom `DMatrixXGBRegressor` or
+  `NativeXGBRegressor` wrappers (guide section 7). Map native aliases: `eta` to
+  `learning_rate`, `alpha` / `lambda_l1` to `reg_alpha`, `lambda` / `lambda_l2`
+  to `reg_lambda`, `num_boost_round` to `n_estimators`, `feature_fraction` to
+  `colsample_bytree`, `bagging_fraction` to `subsample`, `bagging_freq` to
+  `subsample_freq`, `seed` to `random_state`, and `nthread` / `num_threads` to
+  `n_jobs` only when present in the original. Reserve a thin wrapper only for
+  native-only features with no sklearn-API equivalent (custom `obj` / `fobj` or
+  custom `feval`).
 * **MULTI-MODEL ENSEMBLES AND LEARNED OOF BLENDS KEEP BARE MODELS IN THE PLAN.**
   Never hide multiple standard models (`LGBM*`, `CatBoost*`, `XGB*`, sklearn
   estimators) inside an opaque ensemble wrapper (`OOFBlend`,
@@ -184,7 +199,10 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
   disconnected nested DataOps sub-plans (`skrub.var(...)` +
   `plan.skb.make_learner().fit(...)`) inside an estimator's `fit()`. Keep every
   base model (and any per-branch preprocessor) as a bare `.skb.apply(...)` node
-  in `pred` (guide section 7):
+  in `pred` (guide section 7). Built-in `sklearn.ensemble.StackingRegressor`,
+  `StackingClassifier`, `VotingRegressor`, and `VotingClassifier` stay as plain
+  `.skb.apply(..., y=y)` nodes; never unroll them into custom stacking
+  boilerplate because `stratum` lowers them natively:
   - **Fixed-weight / equal-average regression blend:** apply each bare
     regressor directly with `.skb.apply(...)` (sharing one `GetXY` split if
     early-stopped) and combine their predictions in one `skrub.eval_mode()`-gated
@@ -337,9 +355,20 @@ Hard requirements:
    branches. If the target is genuinely untransformed, `pred` IS the prediction
    node -- an identity function bolted on to look compliant is a wasted plan
    node, not a fix.
+   When a target transform or prediction clip depends on training `y` statistics
+   (`y_train.min()`, `y_train.max()`, target scaling), never read `y` at predict
+   time: wrap a single model without `fit_kwargs` in `TransformedTargetRegressor`,
+   or fit a small `TransformerMixin` via `X.skb.apply(TargetTx(), y=y, no_wrap=True)`
+   and pass `.skb.applied_estimator` into the inverse or clip step (guide section 8).
 6. Write fine-grained recorded operations. No Python loop over columns (use
    `skrub.selectors` + transformer broadcasting), no in-place `df["c"] = ...`
    (use `.assign(...)`), and no multi-step `@skrub.deferred` block.
+   Freeze data-dependent column selection at fit time (guide section 6). Never
+   filter columns with recorded pandas indexing (`X.loc[:, X.nunique() > 1]`),
+   because pandas recomputes the mask on the validation fold at predict time and
+   can silently drop or add columns. Use `X.skb.select(s.filter(...))` or
+   `X.skb.drop(s.filter(...))`, `VarianceThreshold`, or a tiny `TransformerMixin`
+   whose `fit` stores `self.cols_` and whose `transform` returns `X[self.cols_]`.
    Row filtering is recordable as well, including a frequency condition:
    `counts = X["c"].value_counts()`, `bad = counts[counts < k].index`,
    `data[~X["c"].isin(bad)].reset_index(drop=True)` -- never wrap that in

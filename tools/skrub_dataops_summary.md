@@ -493,6 +493,25 @@ cats = s.string() | s.categorical()
 non_id_numeric = s.numeric() - s.cols("Id")
 ```
 
+### Freezing data-dependent column selection at fit time
+
+Plain recorded pandas indexing with a data-dependent mask (`X.loc[:, X.nunique() > 1]`,
+variance filters, or duplicate-column checks) recomputes the mask on the validation
+fold at predict time. A column that varies in training can be constant in a small
+validation fold, so the mask drops it silently and breaks downstream shapes.
+
+Freeze column selection on the training fold so predict time reuses the training
+column list.
+
+- **Per-column predicates.** Use `X.skb.select(s.filter(lambda col: col.nunique() > 1))`
+  or `X.skb.drop(s.filter(lambda col: col.nunique() <= 1))`. Selectors evaluate the
+  predicate on the training fold and freeze the matched column names for predict time.
+- **Built-in sklearn selectors.** Apply `VarianceThreshold(threshold=0.0)` with
+  `.skb.apply(...)`.
+- **Cross-column checks.** When a rule compares columns against each other (such as
+  dropping duplicate columns), write a small `TransformerMixin, BaseEstimator` whose
+  `fit` stores `self.cols_` and whose `transform` returns `X[self.cols_]`.
+
 **Broadcasting:** `X.skb.apply(SomeTransformer())` over a multi-column frame
 broadcasts the transformer (one clone per column for single-column transformers),
 eliminating manual `for col in cols:` loops. A custom per-column transformer must
@@ -624,13 +643,41 @@ optimistic. It does keep the regularisation the original intended, which deletin
 Note LightGBM >= 4.6 deprecates `eval_set` in favour of `eval_X`/`eval_y`; keep
 whichever spelling the original used and expect a `LGBMDeprecationWarning`.
 
+### Translating native `xgb.train` and `lgb.train`
+
+Route `xgb.train(params, dtrain, num_boost_round=..., evals=..., early_stopping_rounds=...)`
+and `lgb.train(params, train_set, num_boost_round=..., valid_sets=..., callbacks=...)`
+to bare `XGBRegressor` / `XGBClassifier` and `LGBMRegressor` / `LGBMClassifier`
+paired with `GetXY` and `fit_kwargs`. Do not write custom `DMatrixXGBRegressor` or
+`NativeXGBRegressor` wrappers for standard training loops.
+
+Map native parameter names to their sklearn-API equivalents:
+
+| Native parameter | sklearn-API parameter |
+|---|---|
+| `eta` | `learning_rate` |
+| `alpha` / `lambda_l1` | `reg_alpha` |
+| `lambda` / `lambda_l2` | `reg_lambda` |
+| `num_boost_round` | `n_estimators` |
+| `feature_fraction` | `colsample_bytree` |
+| `bagging_fraction` | `subsample` |
+| `bagging_freq` | `subsample_freq` |
+| `seed` | `random_state` |
+| `nthread` / `num_threads` | `n_jobs` (only when present in the original) |
+
+Reserve a thin wrapper estimator only for native-only features with no sklearn-API
+equivalent, such as a custom `obj` / `fobj` objective or custom `feval` metric.
+
 ### Ensembles and learned OOF blends — keep bare models in the plan
 
 Do **not** hide multiple base models (`LGBMClassifier`, `CatBoostClassifier`,
 `XGBClassifier`, sklearn estimators, ...) inside one opaque wrapper estimator or
 build disconnected nested DataOps sub-plans (`skrub.var(...)` +
 `.skb.make_learner().fit(...)` inside `fit()`). Keep every base model (and any
-per-branch preprocessor) as a bare `.skb.apply(...)` node in `pred`.
+per-branch preprocessor) as a bare `.skb.apply(...)` node in `pred`. Built-in
+`sklearn.ensemble.StackingRegressor`, `StackingClassifier`, `VotingRegressor`,
+and `VotingClassifier` stay as plain `.skb.apply(..., y=y)` nodes; never unroll
+them into custom stacking boilerplate, because `stratum` lowers them natively.
 
 1. **Fixed-weight / equal-average regression blends:** apply each bare
    regressor directly with `.skb.apply(...)` (sharing one `GetXY` split when
@@ -814,6 +861,68 @@ numerically identical to RMSE on the log-space predictions, while every
 pipeline (log target or not) stays comparable. RMSLE rejects negative
 predictions, so add `np.clip(pred, 0, None)` in the non-fit branch when the
 model was fit on a raw target and could extrapolate below zero.
+
+### Target transforms and clips that depend on training `y` statistics
+
+Fixed transforms (`np.log1p` and `np.expm1`) need no fitted state, so the
+`eval_mode()` gate above is enough. Target-derived constants
+(`shift = abs(y_train.min()) + 1`, clip bounds `(y_train.min(), y_train.max())`,
+or target scaling) cannot read `y` at predict time because skrub supplies no `y`
+during prediction.
+
+Store the fitted target statistics in one of two ways.
+
+1. **Single-model plans without `fit_kwargs`.** Wrap the model in
+   `TransformedTargetRegressor(regressor=model, transformer=ShiftLogTarget())`
+   and apply it directly to raw `y`:
+   ```python
+   from sklearn.compose import TransformedTargetRegressor
+
+   pred = X_vec.skb.apply(
+       TransformedTargetRegressor(regressor=model, transformer=ShiftLogTarget()),
+       y=y,
+   )
+   ```
+2. **Plans with `GetXY` + `fit_kwargs` early stopping or ensembles.** Fit a small
+   `TransformerMixin, BaseEstimator` on `(X, y)` via
+   `y_state = X.skb.apply(TargetShiftLog(), y=y, no_wrap=True)` so `fit` records
+   the constants on `self`, `fit_transform` returns the transformed `y`, and
+   `transform` returns `None`. Pass `y_state.skb.applied_estimator` into the
+   `eval_mode()`-gated inverse or clip function (or call `.invert(...)` on each
+   base prediction before a raw-space blend):
+   ```python
+   class TargetShiftLog(TransformerMixin, BaseEstimator):
+       def fit(self, X, y=None):
+           self.shift_ = float(abs(np.min(y)) + 1.0)
+           return self
+
+       def fit_transform(self, X, y=None):
+           self.fit(X, y)
+           return np.log1p(np.asarray(y, dtype=float) + self.shift_)
+
+       def transform(self, X):
+           return None
+
+       def invert(self, pred):
+           return np.expm1(pred) - self.shift_
+
+
+   y_state = X.skb.apply(TargetShiftLog(), y=y, no_wrap=True)
+   pred_log = X.skb.apply(model, y=y_state)
+
+   def invert_predictions(pred, tx, mode):
+       if mode == "fit":
+           return None
+       return tx.invert(pred)
+
+   pred = pred_log.skb.apply_func(
+       invert_predictions, y_state.skb.applied_estimator, skrub.eval_mode()
+   )
+   ```
+   Do **not** call `y.skb.apply(TargetShiftLog())`. Evaluating
+   `y_tx.skb.applied_estimator` in predict mode tries to evaluate its primary
+   input `y` and fails with `UninitializedVariable`. Anchoring the transformer on
+   `X` with `y=y` ensures predict mode evaluates only `X` and never touches `y`.
 
 `eval_mode()` evaluates to `"preview"`, `"fit"`, `"transform"`, `"predict"`, etc.
 `.skb.match(mapping, default=...)` picks by mode; `cond.skb.if_else(a, b)` branches

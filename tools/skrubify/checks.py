@@ -1264,11 +1264,32 @@ def _transformer_output_check(source: str) -> list[tuple[str, str]]:
         tree = ast.parse(source)
     except SyntaxError:
         return []
+    ttr_transformers: set[str] = set()
+    skb_applied: set[str] = set()
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        if _callee_name(call) == "TransformedTargetRegressor":
+            for kw in call.keywords:
+                if kw.arg == "transformer":
+                    for sub in ast.walk(kw.value):
+                        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                            ttr_transformers.add(sub.func.id)
+        elif (isinstance(call.func, ast.Attribute) and call.func.attr == "apply"
+              and call.args):
+            est = call.args[0]
+            if isinstance(est, ast.Call) and isinstance(est.func, ast.Name):
+                skb_applied.add(est.func.id)
+            elif isinstance(est, ast.Name):
+                skb_applied.add(est.id)
+
     out: list[tuple[str, str]] = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.ClassDef) and any(
                 isinstance(b, ast.Name) and b.id == "TransformerMixin"
                 for b in node.bases)):
+            continue
+        if node.name in ttr_transformers and node.name not in skb_applied:
             continue
         for item in node.body:
             if not (isinstance(item, ast.FunctionDef) and item.name == "transform"):
@@ -1826,6 +1847,206 @@ def _catboost_clone_check(source: str) -> list[tuple[str, str]]:
 # sits under the __main__ guard.
 SCORING_CALLS = ("make_grid_search", "make_randomized_search", "cross_validate")
 
+_THREAD_PARAMS = frozenset({"n_jobs", "thread_count", "nthread", "num_threads"})
+_THREAD_SKIP_CALLEES = frozenset(SCORING_CALLS) | frozenset({
+    "cross_val_score", "cross_val_predict",
+})
+
+
+@dataclass(frozen=True)
+class _ThreadSetting:
+    lineno: int
+    param: str
+    value: str
+
+
+def _literal_thread_value(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant):
+        if node.value is None:
+            return "None"
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return str(node.value)
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        operand = node.operand
+        if (isinstance(operand, ast.Constant)
+                and isinstance(operand.value, int)
+                and not isinstance(operand.value, bool)):
+            val = -operand.value if isinstance(node.op, ast.USub) else operand.value
+            return str(val)
+        return None
+    if isinstance(node, ast.Call) and _callee_name(node) == "cpu_count":
+        return "cpu_count()"
+    return None
+
+
+def _extract_thread_settings(source: str) -> list[_ThreadSetting] | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    bindings: dict[str, set[str | None]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            lit = _literal_thread_value(node.value)
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bindings.setdefault(target.id, set()).add(lit)
+                else:
+                    for n in ast.walk(target):
+                        if isinstance(n, ast.Name):
+                            bindings.setdefault(n.id, set()).add(None)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.target, ast.Name):
+                bindings.setdefault(node.target.id, set()).add(
+                    _literal_thread_value(node.value)
+                )
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                bindings.setdefault(node.target.id, set()).add(None)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            for n in ast.walk(node.target):
+                if isinstance(n, ast.Name):
+                    bindings.setdefault(n.id, set()).add(None)
+        elif isinstance(node, ast.comprehension):
+            for n in ast.walk(node.target):
+                if isinstance(n, ast.Name):
+                    bindings.setdefault(n.id, set()).add(None)
+
+    const_names: dict[str, str] = {
+        name: next(iter(vals))
+        for name, vals in bindings.items()
+        if len(vals) == 1 and None not in vals
+    }
+
+    def resolve(node: ast.AST, shadowed: frozenset[str]) -> str | None:
+        lit = _literal_thread_value(node)
+        if lit is not None:
+            return lit
+        if isinstance(node, ast.Name) and node.id not in shadowed:
+            return const_names.get(node.id)
+        return None
+
+    settings: list[_ThreadSetting] = []
+
+    def visit(node: ast.AST, shadowed: frozenset[str]) -> None:
+        if isinstance(node, ast.Call):
+            if _callee_name(node) not in _THREAD_SKIP_CALLEES:
+                for kw in node.keywords:
+                    if kw.arg in _THREAD_PARAMS:
+                        val = resolve(kw.value, shadowed)
+                        if val is not None:
+                            settings.append(_ThreadSetting(kw.value.lineno, kw.arg, val))
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if (isinstance(k, ast.Constant) and isinstance(k.value, str)
+                        and k.value in _THREAD_PARAMS):
+                    val = resolve(v, shadowed)
+                    if val is not None:
+                        settings.append(_ThreadSetting(v.lineno, k.value, val))
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (isinstance(target, ast.Subscript)
+                        and isinstance(target.slice, ast.Constant)
+                        and isinstance(target.slice.value, str)
+                        and target.slice.value in _THREAD_PARAMS):
+                    val = resolve(node.value, shadowed)
+                    if val is not None:
+                        settings.append(
+                            _ThreadSetting(node.value.lineno, target.slice.value, val)
+                        )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = node.args
+            positional = [*args.posonlyargs, *args.args]
+            for arg, default in zip(
+                positional[len(positional) - len(args.defaults):], args.defaults
+            ):
+                if arg.arg in _THREAD_PARAMS:
+                    val = resolve(default, shadowed)
+                    if val is not None:
+                        settings.append(_ThreadSetting(default.lineno, arg.arg, val))
+            for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+                if default is not None and arg.arg in _THREAD_PARAMS:
+                    val = resolve(default, shadowed)
+                    if val is not None:
+                        settings.append(_ThreadSetting(default.lineno, arg.arg, val))
+            param_names = {
+                a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
+            }
+            if args.vararg:
+                param_names.add(args.vararg.arg)
+            if args.kwarg:
+                param_names.add(args.kwarg.arg)
+            body_shadowed = shadowed | param_names
+            for child in node.decorator_list:
+                visit(child, shadowed)
+            for child in args.defaults:
+                visit(child, shadowed)
+            for child in args.kw_defaults:
+                if child is not None:
+                    visit(child, shadowed)
+            for stmt in node.body:
+                visit(stmt, body_shadowed)
+            return
+        elif isinstance(node, ast.Lambda):
+            args = node.args
+            param_names = {
+                a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
+            }
+            if args.vararg:
+                param_names.add(args.vararg.arg)
+            if args.kwarg:
+                param_names.add(args.kwarg.arg)
+            for child in args.defaults:
+                visit(child, shadowed)
+            for child in args.kw_defaults:
+                if child is not None:
+                    visit(child, shadowed)
+            visit(node.body, shadowed | param_names)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            visit(child, shadowed)
+
+    visit(tree, frozenset())
+    return settings
+
+
+def _thread_arg_check(source: str, original: str | None) -> list[tuple[str, str]]:
+    if not original:
+        return []
+    orig_settings = _extract_thread_settings(original)
+    cand_settings = _extract_thread_settings(source)
+    if orig_settings is None or cand_settings is None:
+        return []
+    orig_values = {s.value for s in orig_settings}
+    cand_values = {s.value for s in cand_settings}
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[int, str, str]] = set()
+    for s in cand_settings:
+        if s.value in orig_values:
+            continue
+        key = (s.lineno, s.param, s.value)
+        if key in seen:
+            continue
+        seen.add(key)
+        orig_desc = (
+            f"original sets {', '.join(sorted(orig_values))}"
+            if orig_values else "original sets no thread arguments"
+        )
+        out.append((ERROR, f"line {s.lineno}: {s.param}={s.value} does not match "
+                    f"the original ({orig_desc}). Never silently add or alter "
+                    "thread caps; doing so distorts runtime benchmarks and "
+                    "parallel floating-point reductions."))
+    dropped = sorted(orig_values - cand_values)
+    if dropped:
+        out.append((WARNING, f"original sets thread value(s) {', '.join(dropped)} "
+                    "that were dropped in this conversion. Preserve the original's "
+                    "thread parameters (`n_jobs`, `thread_count`, `nthread`, "
+                    "`num_threads`)."))
+    return out
+
 
 def _main_guard_check(source: str) -> list[tuple[str, str]]:
     """The scoring block must run only under `if __name__ == "__main__":`.
@@ -2021,6 +2242,7 @@ def _stratum_checks(source: str) -> list[tuple[str, str]]:
 def run_checks(source: str, *, strict: bool = False,
                engine: str = "skrub",
                original: str | None = None) -> CheckReport:
+    raw_source = source
     source = strip_noncode(source)
     toplevel = mask_functions(source)
     regions = {"all": source, "plan": plan_block(source),
@@ -2052,5 +2274,7 @@ def run_checks(source: str, *, strict: bool = False,
     for level, msg in list(_arg_checks(source)) + engine_checks:
         (errors if level == ERROR or strict else warnings).append(msg)
     for level, msg in _dropped_early_stopping_check(source, original):
+        (errors if level == ERROR or strict else warnings).append(msg)
+    for level, msg in _thread_arg_check(raw_source, original):
         (errors if level == ERROR or strict else warnings).append(msg)
     return CheckReport(errors, warnings)
