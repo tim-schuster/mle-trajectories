@@ -1340,6 +1340,15 @@ pipeline plan (i.e. the file defines `pred`, `DESCRIPTION`, `PARENT`).
     "All the fits failed" once it happens per fold. List only columns that still
     exist on X; the target is already gone by construction.
 
+24. **Never use both an unmarked DataOp and its `.skb.mark_as_X()` /
+    `.skb.mark_as_y()` / `.skb.set_name()` result in the same plan.** Those
+    methods return a copy that keeps the original node's internal ID. Keeping
+    both the unmarked node (e.g. `target = data["y"]` passed to another op) and
+    `y = target.skb.mark_as_y()` in the same graph builds without error, then
+    raises `ValueError: Node IDs must be unique` inside `check_data_op()` when
+    scoring starts. Always create a separate expression or reference only the
+    marked node.
+
 ---
 
 ## 13. End-to-end worked example (score a candidate on a generic `train.csv`)

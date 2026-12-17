@@ -108,6 +108,15 @@ def main(argv=None) -> int:
                         f"module-level `pred` is a {type(pred).__name__}, not a skrub "
                         "DataOp -- it must be the node returned by .skb.apply(model, y=y)"
                     )
+                out["stage"] = "check-graph"
+                try:
+                    from skrub._data_ops._data_ops import check_data_op
+                except ImportError:
+                    check_data_op = None
+                if check_data_op is not None:
+                    with contextlib.suppress(TimeoutError):
+                        with _budget(INSPECT_BUDGET):
+                            check_data_op(pred)
                 out["stage"] = "inspect"
                 # Everything below is advisory. Each call gets its own budget so
                 # one pathological graph traversal cannot sink a valid plan.

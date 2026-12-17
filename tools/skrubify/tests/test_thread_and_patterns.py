@@ -941,6 +941,49 @@ class TopDescriptors(TransformerMixin, BaseEstimator):
         self.assertEqual(r_nonx.errors, [])
         self.assertEqual(r_nonx.warnings, [])
 
+    def test_fold_seed_tracking_rejected(self):
+        bad = _minimal_plan(
+            "    cv = KFold(n_splits=5, shuffle=True, random_state=42)\n"
+            "    fold_ids = data.skb.apply_func(cv._make_test_folds, data['y'])\n"
+            "    X2 = X.assign(__cv_fold__=fold_ids)\n"
+            "    pred = X2.drop(columns=['__cv_fold__']).skb.apply(Ridge(), y=y)",
+            imports="from sklearn.linear_model import Ridge",
+        )
+        r = run_checks(bad)
+        self.assertTrue(
+            any("seed + fold" in e for e in r.errors),
+            r.errors,
+        )
+
+    def test_duplicate_node_id_caught_at_build_time(self):
+        import tempfile
+        from pathlib import Path
+        from skrubify.validate import build_plan
+
+        src = (
+            "import pandas as pd\n"
+            "import skrub\n"
+            "from sklearn.linear_model import Ridge\n"
+            "from sklearn.model_selection import KFold\n"
+            "with skrub.config_context(eager_data_ops=False):\n"
+            "    data = skrub.as_data_op('train.csv').skb.apply_func(pd.read_csv)\n"
+            "    target = data['y']\n"
+            "    y = target.skb.mark_as_y()\n"
+            "    X = data.drop(columns=['y']).assign(dup=target).skb.mark_as_X(\n"
+            "        cv=KFold(n_splits=5, shuffle=True, random_state=42), split_kwargs={}\n"
+            "    )\n"
+            "    pred = X.skb.apply(Ridge(), y=y)\n"
+            "    if __name__ == '__main__':\n"
+            "        search = pred.skb.make_grid_search(n_jobs=1, fitted=True, refit=False, scoring='r2')\n"
+            "        print(search.results_)\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dup_id.py"
+            p.write_text(src)
+            ok, err, _ = build_plan(p)
+        self.assertFalse(ok)
+        self.assertIn("Node IDs must be unique", err or "")
+
 
 if __name__ == "__main__":
     unittest.main()

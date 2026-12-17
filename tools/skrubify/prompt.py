@@ -40,6 +40,15 @@ step on its own training rows.
 Your job is a FAITHFUL TRANSLATION, not a redesign:
 
 * Keep the original's model family and every hyperparameter value.
+* **Do NOT reproduce per-fold seed offsets (`random_state=42 + fold`,
+  `set_seed(seed + fold)`).** Use the fixed base seed (e.g. `42`) directly on
+  the estimator. Never track outer fold indices (`_make_test_folds`, synthetic
+  `__cv_fold__` / `FOLD_COLUMN` columns, `sum(range(n_splits)) - ...`, or
+  per-fold `.skb.match` seed dispatch) — those add brittle graph machinery and
+  private sklearn calls for negligible seed noise. (By contrast, explicit
+  within-fold multi-seed averaging such as `for seed in [42, 2024]:` IS a
+  multi-model ensemble and should be kept as separate bare `.skb.apply(...)`
+  nodes.)
 * Never silently add, drop, or alter thread parameters (`n_jobs`, `thread_count`,
   `nthread`, `num_threads`, `num_thread`) relative to the original, except the
   output contract's `make_grid_search(n_jobs=1, ...)`.
@@ -116,7 +125,11 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
   never ran (two independent `choose_from`s over 2 estimator sizes and 2 feature
   sets score 4 cells, not 3); and use `choose_from([...])` with explicit values
   only. `choose_float` / `choose_int` / `make_randomized_search` are never used
-  -- the grid search enumerates discrete values.
+  -- the grid search enumerates discrete values. When variants differ ONLY in
+  the feature table and share the exact same downstream model/blend, place
+  `features = skrub.choose_from(feature_sets, name="variant").as_data_op()` on
+  the feature node and apply the shared downstream model/blend once instead of
+  duplicating it per variant.
 * An inner train/validation split INSIDE an estimator (for early stopping, or a
   neural net's own validation) is legitimate and must be KEPT -- it is per-fit,
   not the outer CV. What must go is the *outer* fold loop over the whole table.
@@ -247,7 +260,8 @@ Your job is a FAITHFUL TRANSLATION, not a redesign:
     `skrub.eval_mode()` gate.
   - When scoring a positive error metric (`log_loss`, `rmse`, `mae`) through
     sklearn's negated `neg_*` scorer, negate `mean_test_score` when printing
-    `Final Validation Performance:` so it matches the original's sign.
+    BOTH `Variant score:` and `Final Validation Performance:` so every printed
+    score matches the original's positive sign.
 * DO drop everything that is not part of producing a cross-validated score:
   test-set prediction, submission files, intermediate parquet/csv dumps,
   progress printing per fold, directory creation, chunked reads.

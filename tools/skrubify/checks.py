@@ -77,6 +77,11 @@ RULES: tuple[Rule, ...] = (
          r"^\s*for\s+.*\bin\b.*\b\w*(skf|kf|cv|splitter|split)\w*\.split\s*\(",
          "the manual fold loop must be removed -- skrub re-runs the whole recorded "
          "plan per fold.", ERROR, "toplevel"),
+    Rule("fold-seed-tracking", "forbid",
+         r"\._make_test_folds\s*\(|(?:__cv_fold__|__fold_id__|FOLD_COLUMN|FOLD_COL)\b",
+         "do not track outer fold indices to reproduce per-fold `seed + fold` "
+         "offsets; use the fixed base seed directly on the estimator.",
+         ERROR, "all"),
     Rule("fold-indexing", "forbid", r"\.iloc\s*\[\s*(train|val|test|valid)_(index|idx)",
          "per-fold row indexing must be removed; the CV splitter owns the splits.", ERROR, "toplevel"),
     Rule("sklearn-cv-helper", "forbid", r"\b(cross_val_score|cross_val_predict)\s*\(",
