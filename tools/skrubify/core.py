@@ -137,6 +137,13 @@ def skrubify_file(source: Path, out_path: Path | None = None, *,
         _log(cfg, f"    {v.summary()}")
         if v.ok:
             break
+        if v.run_timed_out and v.checks.ok and v.build_ok and not v.structural:
+            # Out of clock on a clean plan: do not ask the LLM to "fix" a
+            # stopwatch (that pushes it into injecting sched_setaffinity /
+            # threadpool_limits hacks or silently shrinking the search).
+            _log(cfg, "    stopping: run timed out on a clean plan "
+                      "(increase --run-timeout or run on a sample)")
+            break
         if i == cfg.max_repairs:
             break
         for line in v.feedback().splitlines():

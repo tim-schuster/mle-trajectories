@@ -82,6 +82,12 @@ RULES: tuple[Rule, ...] = (
          "do not track outer fold indices to reproduce per-fold `seed + fold` "
          "offsets; use the fixed base seed directly on the estimator.",
          ERROR, "all"),
+    Rule("cpu-affinity-hack", "forbid",
+         r"\bsched_setaffinity\s*\(|\bthreadpool_limits\s*\(",
+         "do not inject CPU affinity or threadpool_limits wrappers into a "
+         "pipeline; keep estimator parameters as in the original and leave "
+         "resource limits to the runner.",
+         ERROR, "all"),
     Rule("fold-indexing", "forbid", r"\.iloc\s*\[\s*(train|val|test|valid)_(index|idx)",
          "per-fold row indexing must be removed; the CV splitter owns the splits.", ERROR, "toplevel"),
     Rule("sklearn-cv-helper", "forbid", r"\b(cross_val_score|cross_val_predict)\s*\(",

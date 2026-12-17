@@ -984,6 +984,41 @@ class TopDescriptors(TransformerMixin, BaseEstimator):
         self.assertFalse(ok)
         self.assertIn("Node IDs must be unique", err or "")
 
+    def test_cpu_affinity_hack_rejected(self):
+        bad_affinity = _minimal_plan(
+            "    os.sched_setaffinity(0, {0, 1})\n"
+            "    pred = X.skb.apply(Ridge(), y=y)",
+            imports="import os\nfrom sklearn.linear_model import Ridge",
+        )
+        bad_tp = _minimal_plan(
+            "    with threadpool_limits(limits=4, user_api='openmp'):\n"
+            "        pred = X.skb.apply(Ridge(), y=y)",
+            imports="from threadpoolctl import threadpool_limits\nfrom sklearn.linear_model import Ridge",
+        )
+        for label, cand in (("sched_setaffinity", bad_affinity), ("threadpool_limits", bad_tp)):
+            with self.subTest(case=label):
+                r = run_checks(cand)
+                self.assertTrue(any("CPU affinity or threadpool_limits" in e for e in r.errors), r.errors)
+
+    def test_run_timed_out_property_and_feedback(self):
+        from skrubify.checks import CheckReport
+        from skrubify.validate import Validation
+
+        v = Validation(
+            checks=CheckReport(errors=[], warnings=[]),
+            build_ok=True,
+            info={"n_nodes": 50, "has_X": True, "has_y": True, "cv": "KFold(n_splits=5)"},
+            run_ok=False,
+            run_error="the run timed out after 1800s",
+        )
+        self.assertTrue(v.run_timed_out)
+        self.assertFalse(v.ok)
+        self.assertIn("RUN TIMED OUT", v.summary())
+        self.assertNotIn("RUN FAILED", v.summary())
+        fb = v.feedback()
+        self.assertIn("timed out", fb)
+        self.assertNotIn("breaks once rows flow through it", fb)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,19 @@ class Validation:
                     and self.build_error.startswith("building the plan timed out"))
 
     @property
+    def run_timed_out(self) -> bool:
+        """The scoring run ran out of clock -- inconclusive, NOT a code defect.
+
+        A multi-variant ablation or heavy ensemble can legitimately exceed the
+        default run timeout on full data or under CPU load. Sending a timeout
+        back to the LLM as a logic failure tricks it into injecting ugly
+        workarounds (e.g. os.sched_setaffinity / threadpool_limits) or dropping
+        variants.
+        """
+        return bool(self.run_error
+                    and self.run_error.startswith("the run timed out"))
+
+    @property
     def ok(self) -> bool:
         return (self.checks.ok and self.build_ok is not False
                 and not self.structural and self.run_ok is not False)
@@ -80,18 +93,25 @@ class Validation:
             parts.append("The plan builds but its graph is wrong:\n" +
                          "\n".join(f"- {m}" for m in self.structural))
         if self.run_ok is False and self.run_error:
-            # The only failures visible here are SCORING-time ones: the graph is
-            # well-formed and every static rule passed, and the plan still died
-            # once data flowed. Hand back the raw traceback -- the useful part is
-            # the frame inside the candidate's own code.
-            parts.append("The plan builds but FAILS WHEN RUN on real data. This is "
-                         "not a contract problem -- the graph is fine and the static "
-                         "checks pass. Something in your own code breaks once rows "
-                         "flow through it (a column that is never created, an index "
-                         "built against the wrong frame, a value that is not the "
-                         "type the next call expects). Read the traceback, find the "
-                         "line in YOUR code, and fix the logic:\n```\n"
-                         f"{self.run_error}\n```")
+            if self.run_timed_out:
+                parts.append("The plan builds and passes all static checks, but "
+                             "execution timed out:\n```\n"
+                             f"{self.run_error}\n```\n"
+                             "Increase --run-timeout or run on a sample rather "
+                             "than adding CPU/threadpool hacks to the pipeline.")
+            else:
+                # The only failures visible here are SCORING-time ones: the graph is
+                # well-formed and every static rule passed, and the plan still died
+                # once data flowed. Hand back the raw traceback -- the useful part is
+                # the frame inside the candidate's own code.
+                parts.append("The plan builds but FAILS WHEN RUN on real data. This is "
+                             "not a contract problem -- the graph is fine and the static "
+                             "checks pass. Something in your own code breaks once rows "
+                             "flow through it (a column that is never created, an index "
+                             "built against the wrong frame, a value that is not the "
+                             "type the next call expects). Read the traceback, find the "
+                             "line in YOUR code, and fix the logic:\n```\n"
+                             f"{self.run_error}\n```")
         if self.checks.warnings:
             parts.append("Warnings (fix if they are real, ignore if intentional):\n" +
                          "\n".join(f"- {m}" for m in self.checks.warnings))
@@ -118,7 +138,7 @@ class Validation:
         if self.run_ok is True:
             bits.append(f"runs (score={self.run_score!r})")
         elif self.run_ok is False:
-            bits.append("RUN FAILED")
+            bits.append("RUN TIMED OUT" if self.run_timed_out else "RUN FAILED")
         bits.append(f"{len(self.checks.errors)} check error(s), "
                     f"{len(self.checks.warnings)} warning(s)")
         return " · ".join(bits)
