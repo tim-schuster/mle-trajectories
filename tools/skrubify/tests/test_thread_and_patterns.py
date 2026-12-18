@@ -1019,6 +1019,37 @@ class TopDescriptors(TransformerMixin, BaseEstimator):
         self.assertIn("timed out", fb)
         self.assertNotIn("breaks once rows flow through it", fb)
 
+    def test_nested_listcomp_splitter_is_not_flagged_as_target_transform(self):
+        defs = """\
+class StackingSplits(TransformerMixin, BaseEstimator):
+    def fit(self, X, y=None):
+        return self
+    def fit_transform(self, X, y=None):
+        labels = np.asarray(y)
+        folds = [
+            {"X": X.iloc[tr], "y": labels[tr]}
+            for tr, _ in KFold(n_splits=2).split(X, labels)
+        ]
+        return {"folds": folds}
+    def transform(self, X):
+        return {"folds": [{"X": X, "y": None}, {"X": X, "y": None}]}
+"""
+        cand = _minimal_plan(
+            "    stacking = X.skb.apply(StackingSplits(), y=y, no_wrap=True)\n"
+            "    fold = stacking['folds'][0]\n"
+            "    y_fold = fold.get('y', y)\n"
+            "    pred = fold['X'].skb.apply(Ridge(), y=y_fold)",
+            imports=(
+                "import numpy as np\n"
+                "from sklearn.base import BaseEstimator, TransformerMixin\n"
+                "from sklearn.linear_model import Ridge"
+            ),
+            defs=defs,
+        )
+        r = run_checks(cand)
+        self.assertEqual(r.errors, [])
+        self.assertEqual(r.warnings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

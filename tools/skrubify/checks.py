@@ -426,6 +426,14 @@ def _classify_no_wrap_class(cls: ast.ClassDef) -> str:
                 if isinstance(expr.func, ast.Attribute) and _is_raw_y_op(expr.func.value):
                     return True
                 return any(_expr_names(a) & raw_y for a in expr.args)
+        if isinstance(expr, ast.Dict):
+            return any(_is_raw_y_op(v) for v in expr.values)
+        if isinstance(expr, (ast.Tuple, ast.List)):
+            return any(_is_raw_y_op(e) for e in expr.elts)
+        if isinstance(expr, (ast.ListComp, ast.GeneratorExp)):
+            return _is_raw_y_op(expr.elt)
+        if isinstance(expr, ast.DictComp):
+            return _is_raw_y_op(expr.value)
         return False
 
     def _expr_transforms_y(expr: ast.AST) -> bool:
@@ -437,6 +445,10 @@ def _classify_no_wrap_class(cls: ast.ClassDef) -> str:
             return any(_expr_transforms_y(v) for v in expr.values)
         if isinstance(expr, (ast.Tuple, ast.List)):
             return any(_expr_transforms_y(e) for e in expr.elts)
+        if isinstance(expr, (ast.ListComp, ast.GeneratorExp)):
+            return _expr_transforms_y(expr.elt)
+        if isinstance(expr, ast.DictComp):
+            return _expr_transforms_y(expr.key) or _expr_transforms_y(expr.value)
         if isinstance(expr, ast.Call) and _callee_name(expr) in ("dict", "zip"):
             return any(_expr_transforms_y(a) for a in (*expr.args, *(kw.value for kw in expr.keywords)))
         return not _is_raw_y_op(expr)
@@ -606,6 +618,7 @@ def _target_transform_check(source: str) -> list[tuple[str, str]]:
                         splits |= targets
             elif is_lookup(val, splits):
                 marked |= targets
+                splits |= targets
             elif isinstance(val, ast.Name):
                 if val.id in derived:
                     derived |= targets
