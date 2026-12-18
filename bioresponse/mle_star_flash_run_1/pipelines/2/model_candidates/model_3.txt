@@ -1,0 +1,61 @@
+## Model name
+Tabular ResNet / Deep MLP with Weight Decay & Dropout
+
+## Example Python code
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import log_loss
+import numpy as np
+
+class TabularResNet(nn.Module):
+    def __init__(self, in_features, hidden_dim=256, dropout=0.3):
+        super().__init__()
+        self.input_layer = nn.Sequential(
+            nn.Linear(in_features, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout)
+        )
+        self.block = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim)
+        )
+        self.head = nn.Linear(hidden_dim, 1)
+        self.act = nn.SiLU()
+
+    def forward(self, x):
+        x = self.input_layer(x)
+        x = self.act(x + self.block(x))
+        return torch.sigmoid(self.head(x)).squeeze(-1)
+
+def train_nn(X_train, y_train, X_val, y_val, in_dim=1776, epochs=40, lr=1e-3):
+    scaler = StandardScaler()
+    X_tr = torch.FloatTensor(scaler.fit_transform(X_train))
+    y_tr = torch.FloatTensor(y_train.values)
+    X_va = torch.FloatTensor(scaler.transform(X_val))
+    y_va = torch.FloatTensor(y_val.values)
+    
+    loader = DataLoader(TensorDataset(X_tr, y_tr), batch_size=128, shuffle=True)
+    model = TabularResNet(in_features=in_dim)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    criterion = nn.BCELoss()
+    
+    for epoch in range(epochs):
+        model.train()
+        for bx, by in loader:
+            optimizer.zero_grad()
+            loss = criterion(model(bx), by)
+            loss.backward()
+            optimizer.step()
+            
+    model.eval()
+    with torch.no_grad():
+        val_preds = model(X_va).cpu().numpy()
+    print(f'Validation Log Loss: {log_loss(y_val, val_preds):.5f}')
+    return val_preds

@@ -1,0 +1,43 @@
+## Model name
+CatBoost Classifier
+
+## Example Python code
+from catboost import CatBoostClassifier
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import log_loss
+import numpy as np
+
+def train_catboost(X, y, X_test):
+    folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    oof_preds = np.zeros(len(X))
+    test_preds = np.zeros(len(X_test))
+    
+    params = {
+        'iterations': 1500,
+        'learning_rate': 0.03,
+        'depth': 6,
+        'loss_function': 'Logloss',
+        'eval_metric': 'Logloss',
+        'rsm': 0.6,  # Subsample features per split to prevent overfitting
+        'l2_leaf_reg': 3.0,
+        'random_seed': 42,
+        'verbose': False
+    }
+    
+    for fold, (trn_idx, val_idx) in enumerate(folds.split(X, y)):
+        X_train, y_train = X.iloc[trn_idx], y.iloc[trn_idx]
+        X_val, y_val = X.iloc[val_idx], y.iloc[val_idx]
+        
+        model = CatBoostClassifier(**params)
+        model.fit(
+            X_train, y_train,
+            eval_set=(X_val, y_val),
+            early_stopping_rounds=50,
+            verbose=False
+        )
+        
+        oof_preds[val_idx] = model.predict_proba(X_val)[:, 1]
+        test_preds += model.predict_proba(X_test)[:, 1] / folds.n_splits
+        
+    print(f'CatBoost OOF Log Loss: {log_loss(y, oof_preds):.5f}')
+    return oof_preds, test_preds

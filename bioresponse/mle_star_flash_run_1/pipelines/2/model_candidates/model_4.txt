@@ -1,0 +1,35 @@
+## Model name
+Calibrated Blending Ensemble (LGBM + CatBoost + XGBoost + Neural Net)
+
+## Example Python code
+from scipy.optimize import minimize
+from sklearn.metrics import log_loss
+import numpy as np
+
+def ensemble_opt_weights(oof_predictions, y_true, test_predictions):
+    """
+    oof_predictions: list of 1D numpy arrays (OOF probability predictions from each model)
+    test_predictions: list of 1D numpy arrays (Test probability predictions from each model)
+    """
+    oof_matrix = np.column_stack(oof_predictions)
+    test_matrix = np.column_stack(test_predictions)
+    n_models = oof_matrix.shape[1]
+    
+    def objective(weights):
+        weights = weights / np.sum(weights)
+        blend = np.clip(np.dot(oof_matrix, weights), 1e-15, 1 - 1e-15)
+        return log_loss(y_true, blend)
+    
+    init_weights = np.ones(n_models) / n_models
+    bounds = [(0, 1) for _ in range(n_models)]
+    constraints = ({'type': 'eq', 'fun': lambda w: 1 - sum(w)})
+    
+    res = minimize(objective, init_weights, method='SLSQP', bounds=bounds, constraints=constraints)
+    best_weights = res.x / np.sum(res.x)
+    
+    final_oof = np.clip(np.dot(oof_matrix, best_weights), 1e-15, 1 - 1e-15)
+    final_test = np.clip(np.dot(test_matrix, best_weights), 1e-15, 1 - 1e-15)
+    
+    print(f'Ensemble Weights: {best_weights}')
+    print(f'Ensemble OOF Log Loss: {log_loss(y_true, final_oof):.5f}')
+    return final_oof, final_test

@@ -1,0 +1,44 @@
+## Model name
+XGBoost Classifier
+
+## Example Python code
+import xgboost as xgb
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import log_loss
+import numpy as np
+
+def train_xgboost(X, y, X_test):
+    folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    oof_preds = np.zeros(len(X))
+    test_preds = np.zeros(len(X_test))
+    
+    params = {
+        'n_estimators': 1500,
+        'learning_rate': 0.03,
+        'max_depth': 6,
+        'subsample': 0.8,
+        'colsample_bytree': 0.6,  # Feature fraction
+        'reg_alpha': 0.1,
+        'reg_lambda': 1.0,
+        'tree_method': 'hist',
+        'eval_metric': 'logloss',
+        'random_state': 42,
+        'early_stopping_rounds': 50
+    }
+    
+    for fold, (trn_idx, val_idx) in enumerate(folds.split(X, y)):
+        X_train, y_train = X.iloc[trn_idx], y.iloc[trn_idx]
+        X_val, y_val = X.iloc[val_idx], y.iloc[val_idx]
+        
+        model = xgb.XGBClassifier(**params)
+        model.fit(
+            X_train, y_train,
+            eval_set=[(X_val, y_val)],
+            verbose=False
+        )
+        
+        oof_preds[val_idx] = model.predict_proba(X_val)[:, 1]
+        test_preds += model.predict_proba(X_test)[:, 1] / folds.n_splits
+        
+    print(f'XGBoost OOF Log Loss: {log_loss(y, oof_preds):.5f}')
+    return oof_preds, test_preds

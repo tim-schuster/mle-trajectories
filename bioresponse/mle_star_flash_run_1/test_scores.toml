@@ -1,0 +1,7 @@
+metric = "log_loss"
+scored_at = 2026-12-08
+note = "Scored ensemble/final/submission.csv against eval/holdouts/bioresponse/answer.csv (751 rows)."
+
+[final]
+score = 0.45708508743714543
+pipeline = "final_solution"
